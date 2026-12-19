@@ -1,12 +1,13 @@
+# Шаблон: install.sh підставляє __USER__ і __DIR__ і копіює в /etc/systemd/system/
 [Unit]
 Description=Visual road following (Pi #2)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-User=pi
-WorkingDirectory=/home/pi/road_follow
-ExecStart=/usr/bin/python3 /home/pi/road_follow/main.py
+User=__USER__
+WorkingDirectory=__DIR__
+ExecStart=__DIR__/.venv/bin/python __DIR__/main.py
 Restart=always
 RestartSec=2
 Nice=-5

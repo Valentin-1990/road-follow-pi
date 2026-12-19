@@ -99,22 +99,20 @@ API для скриптів: `GET /api/status`, `GET /api/schema`, `POST /api/se
 
 ## Встановлення на Pi #2
 
+Покрокова інструкція: **[INSTALL.md](INSTALL.md)**. Коротко:
 ```bash
-sudo apt install python3-opencv python3-numpy python3-yaml python3-pip
-pip3 install --break-system-packages pymavlink
-scp -r road_follow pi@<pi2>:/home/pi/
+git clone https://github.com/Valentin-1990/road-follow-pi.git ~/road-follow-pi
+cd ~/road-follow-pi && ./install.sh && sudo reboot
 ```
-
-**Камера:** використайте **саб-потік** (640x360…704x576, H.264, 10–15 fps, I-кадр кожні 1–2 с).
-Основний 1080p/4K потік у програмному декодері марно навантажує Pi. Якщо CPU не вистачає,
-поставте `backend: gstreamer`: це апаратний декодер Pi 4, і він працює з OpenCV з apt.
+Потім відкрийте `http://<ip-pi2>:8080`.
 
 ## Фаза 1: тільки бачення (зараз)
 
 У `config.yaml`: `mavlink.enabled: false`.
 
 ```bash
-python3 main.py                         # або: python3 main.py --source запис.mp4
+sudo systemctl stop road-follow          # якщо працює служба
+.venv/bin/python main.py                # або: .venv/bin/python main.py --source запис.mp4
 ```
 
 Відкрийте в браузері `http://<ip-pi2>:8080`:
@@ -169,11 +167,7 @@ Port = 14560
    збільшити `lookahead_frac` або `k_angle`; повільно повертається до центру → збільшити `k_offset`.
 
 ## Автозапуск
-```bash
-sudo cp systemd/road-follow.service /etc/systemd/system/
-sudo systemctl enable --now road-follow
-journalctl -u road-follow -f
-```
+`install.sh` сам вмикає службу `road-follow`. Логи: `journalctl -u road-follow -f`.
 
 ## Що далі (коли класичний CV упреться в межі)
 * Перехрестя й розвилки: зараз береться гілка, найближча до прямого курсу. Вибір гілки можна

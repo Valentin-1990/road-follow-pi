@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Встановлення road-follow на Raspberry Pi (Raspberry Pi OS Bookworm, 64-bit).
+# Запуск з папки проєкту від звичайного користувача:   ./install.sh
+#   ./install.sh --no-service   — не встановлювати автозапуск
+set -euo pipefail
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+RUN_USER="$(id -un)"
+SERVICE=1
+[ "${1:-}" = "--no-service" ] && SERVICE=0
+
+if [ "$(id -u)" -eq 0 ]; then
+  echo "Запускайте без sudo: ./install.sh (sudo скрипт попросить сам)"; exit 1
+fi
+
+step() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
+
+step "1/6 Системні пакети (OpenCV з GStreamer, ffmpeg, git)"
+sudo apt-get update
+sudo apt-get install -y \
+  python3-opencv python3-numpy python3-yaml python3-venv python3-pip \
+  ffmpeg git \
+  gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+  gstreamer1.0-plugins-bad gstreamer1.0-libav
+
+step "2/6 Віртуальне середовище Python + pymavlink"
+# --system-site-packages: OpenCV/numpy беруться з apt (з апаратним декодером), pymavlink — з pip
+python3 -m venv --system-site-packages "$DIR/.venv"
+"$DIR/.venv/bin/pip" install --upgrade pip
+"$DIR/.venv/bin/pip" install --upgrade pymavlink
+
+step "3/6 Права доступу до UART (група dialout)"
+sudo usermod -aG dialout,video "$RUN_USER"
+
+step "4/6 Перевірка бібліотек"
+"$DIR/.venv/bin/python" - <<'PY'
+import re, cv2, numpy, yaml, pymavlink
+gst = "так" if re.search(r"GStreamer:\s+YES", cv2.getBuildInformation()) else "ні (backend: gstreamer не працюватиме)"
+print(f"OpenCV {cv2.__version__}, numpy {numpy.__version__}, GStreamer в OpenCV: {gst}")
+PY
+
+step "5/6 Самоперевірка детектора на синтетичних кадрах"
+(cd "$DIR" && "$DIR/.venv/bin/python" tools/synthetic_test.py)
+
+if [ "$SERVICE" -eq 1 ]; then
+  step "6/6 Автозапуск (systemd: road-follow)"
+  sed -e "s#__USER__#$RUN_USER#g" -e "s#__DIR__#$DIR#g" \
+      "$DIR/systemd/road-follow.service" | sudo tee /etc/systemd/system/road-follow.service >/dev/null
+  sudo systemctl daemon-reload
+  sudo systemctl enable road-follow
+  sudo systemctl restart road-follow
+  sleep 2
+  systemctl --no-pager --lines=5 status road-follow || true
+else
+  step "6/6 Автозапуск пропущено (--no-service)"
+fi
+
+IP="$(hostname -I | awk '{print $1}')"
+echo
+echo "Готово. Сторінка налаштувань: http://${IP}:8080"
+echo "Логи: journalctl -u road-follow -f"
+echo "Якщо додали користувача в dialout вперше — перезавантажте Pi (sudo reboot) перед роботою з UART."
