@@ -41,9 +41,6 @@ class RoadDetector:
         self.seed_cx_frac = 0.5          # зразок їде за дорогою, якщо платформа зміщена
         self.s_angle = None
         self.s_offset = None
-        # мінімальні допуски (std) ознак [L, g_n, r_n, текстура]
-        self.floor = np.array([cfg["l_std_floor"], cfg["chroma_std_floor"],
-                               cfg["chroma_std_floor"], cfg["texture_std_floor"]], np.float32)
 
     # ---------- ознаки ----------
     def _features(self, bgr):
@@ -73,7 +70,11 @@ class RoadDetector:
             if keep.sum() > 50:
                 samples = samples[keep]
         mean = samples.mean(0)
-        cov = np.cov(samples, rowvar=False) + np.diag(self.floor ** 2)
+        # мінімальні допуски (std) ознак [L, g_n, r_n, текстура]; читаються щоразу — міняються з веб
+        c = self.c
+        floor = np.array([c["l_std_floor"], c["chroma_std_floor"], c["chroma_std_floor"],
+                          c["texture_std_floor"]], np.float32)
+        cov = np.cov(samples, rowvar=False) + np.diag(floor ** 2)
         if self.mean is None:
             self.mean, self.cov = mean, cov
         else:
@@ -113,6 +114,8 @@ class RoadDetector:
 
         if self.mean is None:
             self._update_model(seed, 1.0)
+        if self.mean is None:          # кадр замалий для зразка
+            return res
 
         d = F - self.mean
         m = np.einsum("ij,jk,ik->i", d, self.icov, d).reshape(rh, W)
@@ -191,7 +194,7 @@ class RoadDetector:
             return res
 
         P = np.array(pts, dtype=np.float32)
-        deg = min(c["poly_degree"], 2 if len(pts) >= 12 else 1)
+        deg = min(int(c["poly_degree"]), 2 if len(pts) >= 12 else 1)
         poly = np.polyfit(P[:, 1], P[:, 0], deg, w=np.array(wts))
         resid = np.abs(np.polyval(poly, P[:, 1]) - P[:, 0])
         y_look = rh - 1 - c["lookahead_frac"] * rh
@@ -252,7 +255,7 @@ class RoadDetector:
         return int(starts[k]), int(ends[k])
 
 
-def draw_overlay(frame, res: RoadResult, status_lines=()):
+def draw_overlay(frame, res: RoadResult, status_lines=(), text=True):
     """Візуалізація у proc-масштабі (для веб-відладки)."""
     s = res.scale
     H0, W0 = frame.shape[:2]
@@ -278,6 +281,8 @@ def draw_overlay(frame, res: RoadResult, status_lines=()):
     if res.target:
         cv2.circle(img, (int(res.target[0]), int(res.target[1])), 5, (0, 0, 255), 2)
     cv2.line(img, (W // 2, H), (W // 2, H - 20), (255, 255, 255), 1)
+    if not text:
+        return img
     lines = [f"conf {res.confidence:.2f}  ang {math.degrees(res.angle_rad):+.1f}  off {res.offset:+.2f}",
              *status_lines]
     for i, t in enumerate(lines):

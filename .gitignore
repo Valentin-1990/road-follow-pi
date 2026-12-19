@@ -3,3 +3,5 @@ __pycache__/
 recordings/
 test_out/*
 !test_out/all.jpg
+config.local.yaml
+*.local.yaml

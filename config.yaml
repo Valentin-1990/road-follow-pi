@@ -82,8 +82,12 @@ switch:
     throttle_reversed: false
 
 # ---------------- Відладка ----------------
+# Усе нижче можна міняти з веб-сторінки http://<pi2>:8080 (зміни пишуться в config.local.yaml)
 debug:
-  web_port: 8080           # http://<pi2>:8080 — відео з накладеною маскою
+  web_port: 8080           # http://<pi2>:8080 — відео, статус і всі налаштування
+  web_password: ""         # порожньо = без пароля (логін будь-який)
   web_fps: 8
+  jpeg_quality: 70
+  view: overlay            # overlay | raw | mask
   record_dir: "recordings" # збір кадрів для майбутнього датасету
   record_every_n: 0        # 0 = не записувати; 15 = кожен 15-й кадр

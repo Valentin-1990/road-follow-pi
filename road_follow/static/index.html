@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Road Follow — Pi #2</title>
+<style>
+:root{--bg:#101418;--panel:#182028;--line:#26313c;--text:#dde3ea;--dim:#8a97a6;--acc:#4aa3ff;
+--ok:#3ccf7a;--warn:#f0b429;--bad:#ef5b5b;--r:8px}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+header{position:sticky;top:0;z-index:5;background:#0c1014;border-bottom:1px solid var(--line);
+ display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:8px 12px}
+header h1{font-size:15px;margin:0 8px 0 0;font-weight:600}
+.chip{padding:3px 9px;border-radius:99px;background:var(--panel);border:1px solid var(--line);font-size:12px;white-space:nowrap}
+.chip.ok{color:var(--ok);border-color:#24553a}.chip.warn{color:var(--warn);border-color:#5a4a1c}.chip.bad{color:var(--bad);border-color:#5a2727}
+.spacer{flex:1}
+button,select,input,textarea{font:inherit;color:var(--text)}
+button{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:6px 11px;cursor:pointer}
+button:hover{border-color:var(--acc)}button.primary{background:#1f4f80;border-color:#2c6aa8}
+button.danger{border-color:#5a2727;color:#ffb3b3}button:disabled{opacity:.45;cursor:not-allowed}
+main{display:grid;grid-template-columns:minmax(320px,1fr) minmax(360px,520px);gap:12px;padding:12px}
+@media(max-width:900px){main{grid-template-columns:1fr}}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:12px}
+.left{display:flex;flex-direction:column;gap:12px}
+@media(min-width:901px){.left{position:sticky;top:60px;align-self:start}}
+#video{width:100%;border-radius:6px;background:#000;display:block;image-rendering:pixelated;cursor:crosshair}
+.vtools{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px;font-size:13px;color:var(--dim)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:8px}
+.stat{background:#121a21;border:1px solid var(--line);border-radius:6px;padding:6px 8px}
+.stat b{display:block;font-size:17px;font-weight:600;font-variant-numeric:tabular-nums}
+.stat span{font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.04em}
+.bar{height:6px;background:#0c1014;border-radius:3px;overflow:hidden;margin-top:4px}.bar i{display:block;height:100%;background:var(--acc)}
+.rc{display:grid;grid-template-columns:28px 1fr 44px;gap:4px 8px;align-items:center;font-size:12px;font-variant-numeric:tabular-nums}
+.rc .track{position:relative;height:8px;background:#0c1014;border-radius:4px}
+.rc .track i{position:absolute;top:0;bottom:0;left:0;background:#5d7287;border-radius:4px}
+.rc .sw .track i{background:var(--warn)} .rc .sw{color:var(--warn);font-weight:600}
+.rc .mark{position:absolute;top:-2px;bottom:-2px;width:2px;background:#fff8}
+.tabs{display:flex;flex-wrap:wrap;gap:4px;margin-bottom:10px}
+.tabs button{border-radius:99px;padding:5px 12px}.tabs button.on{background:#1f4f80;border-color:#2c6aa8}
+.field{border-top:1px solid var(--line);padding:10px 0}
+.field:first-child{border-top:0}
+.flabel{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:5px}
+.flabel b{font-weight:600}
+.badge{font-size:10px;padding:1px 6px;border-radius:4px;border:1px solid var(--line);color:var(--dim)}
+.badge.restart{color:var(--warn);border-color:#5a4a1c}.badge.capture{color:var(--acc);border-color:#21466b}
+.badge.lock{color:#ff9d9d;border-color:#5a2727}.badge.mod{color:var(--ok);border-color:#24553a}
+.help{font-size:12px;color:var(--dim);margin-top:4px}
+.row{display:flex;gap:8px;align-items:center}
+.row input[type=range]{flex:1;accent-color:var(--acc)}
+.row input[type=number]{width:96px}
+input[type=text],input[type=password],input[type=number],select,textarea{background:#0f151b;border:1px solid var(--line);
+ border-radius:6px;padding:6px 8px;width:100%}
+.row input[type=text],.row input[type=password]{flex:1}
+textarea{min-height:70px;font-family:ui-monospace,monospace;font-size:12px}
+.def{font-size:11px;color:var(--dim)}
+.def a{color:var(--acc);cursor:pointer;margin-left:4px}
+.err{color:var(--bad);font-size:12px;margin-top:3px}
+.banner{padding:8px 12px;border-radius:6px;margin:0 12px;display:none;gap:10px;align-items:center;flex-wrap:wrap}
+.banner.show{display:flex}
+.banner.warn{background:#2a2410;border:1px solid #5a4a1c}.banner.lock{background:#2a1414;border:1px solid #5a2727}
+#toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:#1f2b36;border:1px solid var(--line);
+ padding:8px 14px;border-radius:6px;opacity:0;transition:opacity .2s;pointer-events:none;z-index:10}
+.switch{position:relative;width:42px;height:24px;display:inline-block}
+.switch input{opacity:0;width:0;height:0}
+.switch span{position:absolute;inset:0;background:#33414e;border-radius:12px;transition:.15s;cursor:pointer}
+.switch span:before{content:"";position:absolute;width:18px;height:18px;left:3px;top:3px;background:#dde3ea;border-radius:50%;transition:.15s}
+.switch input:checked+span{background:var(--acc)}.switch input:checked+span:before{transform:translateX(18px)}
+.switch input:disabled+span{opacity:.4}
+h3{margin:0 0 8px;font-size:13px;color:var(--dim);font-weight:600;text-transform:uppercase;letter-spacing:.05em}
+</style>
+</head>
+<body>
+<header>
+  <h1>Road Follow · Pi #2</h1>
+  <span class="chip" id="c_sw">—</span>
+  <span class="chip" id="c_mode">—</span>
+  <span class="chip" id="c_road">—</span>
+  <span class="chip" id="c_fps">—</span>
+  <span class="spacer"></span>
+  <button class="primary" id="b_save">Зберегти</button>
+  <button id="b_revert" title="Повернути збережені значення">Відкинути</button>
+  <button id="b_more">⋯</button>
+</header>
+<div id="more" class="banner" style="margin-top:8px;background:#141b22;border:1px solid var(--line)">
+  <button id="b_defaults">Скинути все до стандартних</button>
+  <button id="b_reset_model">Скинути модель дороги</button>
+  <a href="/snapshot.jpg"><button>Завантажити кадр камери</button></a>
+  <a href="/api/config.yaml"><button>Завантажити конфігурацію</button></a>
+  <button class="danger" id="b_restart">Перезапустити програму</button>
+</div>
+<div id="bn_lock" class="banner lock" style="margin-top:8px">🔒 Pi керує ровером: налаштування камери, MAVLink і перемикача заблоковані. Регулятор і детектор можна міняти на ходу — обережно.</div>
+<div id="bn_unsaved" class="banner warn" style="margin-top:8px">Є незбережені зміни (<span id="unsaved_n"></span>) — без збереження зникнуть після перезапуску. <button class="primary" onclick="act('save')">Зберегти</button></div>
+<div id="bn_restart" class="banner warn" style="margin-top:8px">Деякі зміни запрацюють після перезапуску: <span id="restart_list"></span>. <button class="danger" onclick="act('restart')">Перезапустити</button></div>
+<main>
+  <div class="left">
+    <div class="panel">
+      <img id="video" src="/stream" alt="відео">
+      <div class="vtools">
+        <label><input type="checkbox" id="clickHorizon"> клік по відео = горизонт</label>
+        <span class="spacer"></span>
+        <select id="viewSel" style="width:auto"><option value="overlay">з розміткою</option><option value="raw">без розмітки</option><option value="mask">тільки маска</option></select>
+        <button id="b_rec">Запис</button>
+      </div>
+    </div>
+    <div class="panel">
+      <h3>Стан</h3>
+      <div class="grid" id="stats"></div>
+    </div>
+    <div class="panel" id="rcPanel">
+      <h3>Канали пульта (RC_CHANNELS)</h3>
+      <div class="rc" id="rc"></div>
+      <div class="help">Пересуньте перемикач на пульті і подивіться, який канал змінюється. Жовтий — вибраний канал перемикача, білі риски — пороги.</div>
+    </div>
+  </div>
+  <div class="panel">
+    <div class="tabs" id="tabs"></div>
+    <div id="fields"></div>
+  </div>
+</main>
+<div id="toast"></div>
+<script>
+const $=id=>document.getElementById(id);
+let schema=null, values={}, tab=localStorage.tab||'detector', status={}, timers={};
+const APPLY={live:['на льоту',''],capture:['перепідключить камеру','capture'],restart:['після перезапуску','restart']};
+
+function toast(t){const e=$('toast');e.textContent=t;e.style.opacity=1;clearTimeout(e._t);e._t=setTimeout(()=>e.style.opacity=0,2500)}
+async function api(path,body){const r=await fetch(path,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{});return r.json()}
+function fmt(v){return v===null||v===undefined?'—':(typeof v==='boolean'?(v?'так':'ні'):String(v))}
+
+async function loadSchema(){const s=await api('/api/schema');schema=s;values=s.values;renderTabs();renderFields()}
+function renderTabs(){const t=$('tabs');t.innerHTML='';for(const s of schema.sections){const b=document.createElement('button');
+ b.textContent=s.title;b.className=s.id===tab?'on':'';b.onclick=()=>{tab=s.id;localStorage.tab=tab;renderTabs();renderFields()};t.appendChild(b)}}
+
+function renderFields(){
+ const sec=schema.sections.find(s=>s.id===tab)||schema.sections[0];const box=$('fields');box.innerHTML='';
+ for(const f of sec.fields){const v=values[f.key]||{};const d=document.createElement('div');d.className='field';d.id='f_'+f.key;
+  const ap=APPLY[f.apply];
+  d.innerHTML=`<div class="flabel"><b>${f.label}</b>${f.apply!=='live'?`<span class="badge ${ap[1]}">${ap[0]}</span>`:''}
+   ${f.lock?'<span class="badge lock" title="Блокується, поки Pi керує">🔒</span>':''}
+   <span class="badge mod" style="display:none">змінено</span></div><div class="ctl"></div>
+   <div class="def"></div>${f.help?`<div class="help">${f.help}</div>`:''}<div class="err"></div>`;
+  box.appendChild(d);buildControl(f,d.querySelector('.ctl'),v.value);updateFieldMeta(f)}
+ applyLock()}
+
+function buildControl(f,el,val){
+ const send=(x)=>setValue(f.key,x);
+ if(f.kind==='int'||f.kind==='float'){
+  el.className='row';const r=document.createElement('input');r.type='range';r.min=f.min;r.max=f.max;r.step=f.step;
+  const n=document.createElement('input');n.type='number';n.min=f.min;n.max=f.max;n.step=f.step;
+  r.value=n.value=val;r.oninput=()=>{n.value=r.value;debounce(f.key,()=>send(r.value),150)};
+  n.onchange=()=>{r.value=n.value;send(n.value)};el.append(r,n)}
+ else if(f.kind==='bool'){const l=document.createElement('label');l.className='switch';
+  l.innerHTML='<input type="checkbox"><span></span>';const c=l.querySelector('input');c.checked=!!val;c.onchange=()=>send(c.checked);el.appendChild(l)}
+ else if(f.kind==='choice'){const s=document.createElement('select');for(const c of f.choices){const o=document.createElement('option');
+  o.value=c;o.textContent=c;s.appendChild(o)}s.value=String(val);s.onchange=()=>send(s.value);el.appendChild(s)}
+ else if(f.kind==='text'){const t=document.createElement('textarea');t.value=val??'';t.onchange=()=>send(t.value);el.appendChild(t)}
+ else{el.className='row';const i=document.createElement('input');i.type=f.secret?'password':'text';i.value=val??'';
+  i.onchange=()=>send(i.value);i.onkeydown=e=>{if(e.key==='Enter')i.blur()};el.appendChild(i);
+  if(f.secret){const b=document.createElement('button');b.textContent='👁';b.type='button';b.onclick=()=>i.type=i.type==='password'?'text':'password';el.appendChild(b)}}
+}
+function setControl(f,val){const el=document.querySelector(`[id="f_${f.key}"] .ctl`);if(!el||el.contains(document.activeElement))return;
+ for(const i of el.querySelectorAll('input,select,textarea')){if(i.type==='checkbox')i.checked=!!val;else if(i.type!=='button')i.value=val??''}}
+function updateFieldMeta(f){const v=values[f.key]||{};const d=document.querySelector(`[id="f_${f.key}"]`);if(!d)return;
+ const isDef=JSON.stringify(v.value)===JSON.stringify(v.default);
+ const dv=f.secret?(v.default?'••••':'порожньо'):fmt(v.default);
+ d.querySelector('.def').innerHTML=v.cli?'задано з командного рядка':(isDef?'':`стандартне: ${dv}<a>↺ повернути</a>`);
+ const a=d.querySelector('.def a');if(a)a.onclick=()=>{setValue(f.key,v.default);};
+ d.querySelector('.badge.mod').style.display=JSON.stringify(v.value)!==JSON.stringify(v.saved)?'':'none'}
+
+function debounce(k,fn,ms){clearTimeout(timers[k]);timers[k]=setTimeout(fn,ms)}
+async function setValue(key,val){
+ const r=await api('/api/set',{[key]:val});const d=document.querySelector(`[id="f_${key}"] .err`);
+ if(r.errors&&r.errors[key]){if(d)d.textContent=r.errors[key];toast('⚠ '+r.errors[key]);await refreshValues();return}
+ if(d)d.textContent='';if(r.restart&&r.restart.length)toast('Запрацює після перезапуску');
+ setTimeout(refreshValues,250)}
+async function refreshValues(){const s=await api('/api/schema');values=s.values;
+ for(const sec of schema.sections)for(const f of sec.fields){if(sec.id===tab){setControl(f,values[f.key].value);updateFieldMeta(f)}}
+ $('viewSel').value=values['debug.view'].value}
+
+async function act(name){if(name==='restart'&&!confirm('Перезапустити програму? Відео пропаде на кілька секунд.'))return;
+ if(name==='defaults'&&!confirm('Повернути всі налаштування до стандартних (config.yaml)?'))return;
+ const r=await api('/api/action',{name});toast(r.msg||(r.ok?'готово':'помилка: '+JSON.stringify(r.errors||{})));
+ if(name==='restart'&&r.ok){setTimeout(()=>location.reload(),4000);return}setTimeout(refreshValues,300)}
+
+function applyLock(){const lock=!!status.locked;$('bn_lock').classList.toggle('show',lock);
+ if(!schema)return;for(const sec of schema.sections)for(const f of sec.fields){const d=document.querySelector(`[id="f_${f.key}"]`);
+  if(d)for(const i of d.querySelectorAll('.ctl input,.ctl select,.ctl textarea'))i.disabled=lock&&f.lock}
+ $('b_restart').disabled=lock}
+
+function stat(label,val,bar){return `<div class="stat"><span>${label}</span><b>${val}</b>${bar!==undefined?`<div class="bar"><i style="width:${Math.max(0,Math.min(100,bar*100))}%"></i></div>`:''}</div>`}
+function chip(id,text,cls){const e=$(id);e.textContent=text;e.className='chip '+(cls||'')}
+async function poll(){
+ try{status=await api('/api/status')}catch(e){chip('c_sw','немає зв\'язку з Pi','bad');return}
+ const s=status;
+ const swc={ACTIVE:'ok',ENGAGING:'warn',RELEASING:'warn',BLOCKED:'bad',OFF:'',WAIT_LOW:'warn'}[s.switch_state]??'';
+ chip('c_sw',s.control_enabled?('Автопілот: '+s.switch_state):(s.mavlink?'Керування вимкнено':'MAVLink вимкнено'),swc);
+ chip('c_mode',s.mavlink?(s.link_ok?`${s.mode}${s.armed?' · ARMED':''}`:'немає зв\'язку з ровером'):'—',s.mavlink?(s.link_ok?(s.armed?'warn':''):'bad'):'');
+ chip('c_road',!s.camera?'немає камери':(s.road_ok?`дорога ${Math.round(s.confidence*100)}%`:'дороги не видно'),!s.camera?'bad':(s.road_ok&&s.confidence>0.6?'ok':'warn'));
+ chip('c_fps',`${s.fps} fps${s.cpu_temp?` · ${s.cpu_temp}°C`:''}`,s.cpu_temp>75?'bad':'');
+ $('stats').innerHTML=[
+  stat('Впевненість',s.confidence==null?'—':s.confidence.toFixed(2),s.confidence??0),
+  stat('Кут, °',fmt(s.angle_deg)),stat('Зсув',fmt(s.offset)),
+  stat('Команда',fmt(s.cmd_state)),stat('Поворот, рад/с',fmt(s.yaw_rate)),stat('Газ',fmt(s.thrust),s.thrust??0),
+  stat('Керує зараз',s.drive?'ТАК':'ні'),stat('Причина',s.switch_reason||'—'),
+  stat('Навантаження',fmt(s.load)),stat('Запис',s.recording?'йде':'ні')].join('');
+ $('b_rec').textContent=s.recording?'⏹ Зупинити запис':'⏺ Запис кадрів';
+ if(s.rc){$('rcPanel').style.display='';const on=values['switch.on_pwm']?.value,off=values['switch.off_pwm']?.value;
+  const pos=p=>((p-900)/1200*100).toFixed(1);let h='';
+  s.rc.forEach((p,i)=>{if(p===null&&i>=8&&i+1!==s.switch_channel)return;const sw=i+1===s.switch_channel;
+   h+=`<div class="${sw?'sw':''}">ch${i+1}</div><div class="${sw?'sw':''}"><div class="track"><i style="width:${p?pos(p):0}%"></i>
+   ${sw&&on?`<span class="mark" style="left:${pos(on)}%"></span><span class="mark" style="left:${pos(off)}%"></span>`:''}</div></div><div class="${sw?'sw':''}">${p??'—'}</div>`});
+  $('rc').innerHTML=h}else $('rcPanel').style.display='none';
+ $('bn_unsaved').classList.toggle('show',s.unsaved.length>0);$('unsaved_n').textContent=s.unsaved.length;
+ $('bn_restart').classList.toggle('show',s.restart_needed.length>0);$('restart_list').textContent=s.restart_needed.join(', ');
+ applyLock()}
+
+$('b_save').onclick=()=>act('save');$('b_revert').onclick=()=>act('revert');$('b_defaults').onclick=()=>act('defaults');
+$('b_restart').onclick=()=>act('restart');$('b_reset_model').onclick=()=>act('reset_model');
+$('b_more').onclick=()=>$('more').classList.toggle('show');
+$('viewSel').onchange=e=>setValue('debug.view',e.target.value);
+$('b_rec').onclick=()=>setValue('debug.record_every_n',status.recording?0:15);
+$('video').onclick=e=>{if(!$('clickHorizon').checked)return;const r=e.target.getBoundingClientRect();
+ setValue('detector.horizon_frac',+((e.clientY-r.top)/r.height).toFixed(2))};
+$('video').onerror=()=>setTimeout(()=>{$('video').src='/stream?'+Date.now()},2000);
+loadSchema().then(()=>$('viewSel').value=values['debug.view'].value);poll();setInterval(poll,700);setInterval(refreshValues,5000);
+</script>
+</body>
+</html>

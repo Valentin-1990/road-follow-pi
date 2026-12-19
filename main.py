@@ -1,129 +1,270 @@
 #!/usr/bin/env python3
 """Візуальне утримання платформи на дорозі (друга Raspberry Pi).
 
-  python3 main.py                       # з config.yaml
+  python3 main.py                       # з config.yaml (+ config.local.yaml з веб-сторінки)
   python3 main.py --source video.mp4    # офлайн-тест на записаному відео
+Налаштування: http://<ip-pi2>:8080
 """
 import argparse
 import logging
 import math
 import os
+import queue
+import sys
 import time
 
 import cv2
-import yaml
+import numpy as np
 
 from road_follow.capture import LatestFrameCapture
 from road_follow.detector import RoadDetector, draw_overlay
-from road_follow.controller import RoadController, Command
-from road_follow.web import DebugServer
+from road_follow.controller import RoadController
+from road_follow.settings import Settings, set_path
+from road_follow.settings_schema import SECTIONS, FIELDS
+from road_follow.web import WebServer
 
 log = logging.getLogger("main")
 
 
+def cpu_temp():
+    try:
+        with open("/sys/class/thermal/thermal_zone0/temp") as f:
+            return round(int(f.read()) / 1000, 1)
+    except (OSError, ValueError):
+        return None
+
+
+class App:
+    def __init__(self, args):
+        cli = {"capture.url": args.source} if args.source else {}
+        self.settings = Settings(args.config, cli)
+        self.cfg = cfg = self.settings.cfg
+        self.pending = queue.Queue()
+        self.want_restart = False
+        self.res = self.cmd = None
+        self.frame = None
+        self.fps = 0.0
+        self.drive = False
+        self.rec_dir = None
+
+        self.cap = LatestFrameCapture(cfg["capture"]).start()
+        self.det = RoadDetector(cfg["detector"])
+        self.ctl = RoadController(cfg["control"])
+        self.mav = self.sw = None
+        if cfg["mavlink"]["enabled"]:
+            from road_follow.mavlink_link import MavLink
+            from road_follow.autopilot_switch import AutopilotSwitch
+            self.mav = MavLink(cfg["mavlink"])
+            if cfg["mavlink"]["control_enabled"]:
+                self.sw = AutopilotSwitch(cfg["switch"], self.mav)
+        self.web = WebServer(self, cfg["debug"]["web_port"])
+
+    # ================= API для веб-сторінки (викликається з потоків веб-сервера) =================
+    @property
+    def driving(self):
+        return self.sw is not None and self.sw.state in ("ACTIVE", "ENGAGING", "RELEASING")
+
+    def schema(self):
+        return {"sections": SECTIONS, "values": self.settings.describe(),
+                "local_file": os.path.basename(self.settings.local_path)}
+
+    def submit(self, changes):
+        ok, errors = self.settings.validate(changes)
+        restart, accepted = [], []
+        for path, v in ok.items():
+            f = FIELDS[path]
+            if f["lock"] and self.driving:
+                errors[path] = "не можна, поки Pi керує ровером — опустіть перемикач"
+                continue
+            if path in self.settings.cli:
+                errors[path] = "задано з командного рядка (--source)"
+                continue
+            self.pending.put((path, v))
+            accepted.append(path)
+            if f["apply"] == "restart":
+                restart.append(path)
+        return {"accepted": accepted, "errors": errors, "restart": restart}
+
+    def action(self, name):
+        s = self.settings
+        if name == "save":
+            s.save()
+            return {"ok": True, "msg": f"збережено в {os.path.basename(s.local_path)}"}
+        if name in ("revert", "defaults"):
+            vals = s.target_values("saved" if name == "revert" else "defaults")
+            r = self.submit(vals)
+            if name == "defaults" and not r["errors"]:
+                r["msg"] = "стандартні значення застосовано; натисніть «Зберегти», щоб записати"
+            return {"ok": not r["errors"], **r}
+        if name == "restart":
+            if self.driving:
+                return {"ok": False, "msg": "не можна, поки Pi керує ровером"}
+            self.want_restart = True
+            return {"ok": True, "msg": "перезапуск…"}
+        if name == "reset_model":
+            self.pending.put(("__reset_model__", None))
+            return {"ok": True, "msg": "модель дороги скинуто — візьметься новий зразок"}
+        return {"ok": False, "msg": f"невідома дія {name}"}
+
+    def snapshot_jpeg(self):
+        f = self.frame
+        if f is None:
+            return None
+        ok, jpg = cv2.imencode(".jpg", f, [cv2.IMWRITE_JPEG_QUALITY, 95])
+        return jpg.tobytes() if ok else None
+
+    def status(self):
+        res, cmd, mav, sw = self.res, self.cmd, self.mav, self.sw
+        st = {
+            "fps": round(self.fps, 1), "cpu_temp": cpu_temp(),
+            "load": round(os.getloadavg()[0], 2) if hasattr(os, "getloadavg") else None,
+            "camera": self.frame is not None,
+            "road_ok": bool(res and res.ok), "confidence": round(res.confidence, 3) if res else None,
+            "angle_deg": round(math.degrees(res.angle_rad), 1) if res else None,
+            "offset": round(res.offset, 3) if res else None,
+            "cmd_state": cmd.state if cmd else None,
+            "yaw_rate": round(cmd.yaw_rate, 3) if cmd else None,
+            "thrust": round(cmd.thrust, 3) if cmd else None,
+            "drive": self.drive, "recording": bool(self.rec_dir),
+            "mavlink": mav is not None, "link_ok": bool(mav and mav.link_ok),
+            "mode": mav.mode if mav else None, "armed": mav.armed if mav else None,
+            "rc": [mav.rc_pwm(i) for i in range(1, 19)] if mav else None,
+            "switch_channel": self.cfg["switch"]["channel"],
+            "switch_state": sw.state if sw else None, "switch_reason": sw.reason if sw else None,
+            "control_enabled": sw is not None, "locked": self.driving,
+            "unsaved": self.settings.unsaved(),
+            "restart_needed": sorted(self.settings.restart_needed),
+        }
+        return st
+
+    # ================= застосування змін (у головному потоці) =================
+    def _apply_pending(self):
+        recapture = False
+        while True:
+            try:
+                path, v = self.pending.get_nowait()
+            except queue.Empty:
+                break
+            if path == "__reset_model__":
+                self.det.reset()
+                continue
+            old = self.settings.value(path)
+            if old == v:
+                continue
+            set_path(self.cfg, path, v)
+            f = FIELDS[path]
+            log.info("налаштування %s: %r -> %r", path, "***" if f.get("secret") else old,
+                     "***" if f.get("secret") else v)
+            if f["apply"] == "capture":
+                recapture = True
+            elif f["apply"] == "restart":
+                self.settings.restart_needed.add(path)
+            if path == "detector.proc_width":
+                self.det.reset()
+            if path in ("debug.record_every_n", "debug.record_dir"):
+                self.rec_dir = None
+        if recapture:
+            log.info("перепідключення камери")
+            self.cap.stop()
+            self.cap = LatestFrameCapture(self.cfg["capture"]).start()
+            self.det.reset()
+
+    # ================= головний цикл =================
+    def run(self):
+        cfg = self.cfg
+        last_seq, last_web, n_frames = 0, 0.0, 0
+        fps_t, fps_n = time.monotonic(), 0
+        log.info("старт; сторінка налаштувань: http://<ip>:%d", cfg["debug"]["web_port"])
+        try:
+            while not self.want_restart:
+                t0 = time.monotonic()
+                self._apply_pending()
+                frame, ts, seq = self.cap.read()
+                fresh = frame is not None and (t0 - ts) < cfg["capture"]["max_frame_age_s"]
+
+                if fresh and seq != last_seq:
+                    last_seq = seq
+                    self.frame = frame
+                    self.res = self.det.process(frame)
+                    n_frames += 1
+                    fps_n += 1
+                    self._record(frame, n_frames)
+                elif not fresh:
+                    self.res = None
+                res = self.res
+                cmd = self.cmd = self.ctl.update(res)
+
+                # ---- MAVLink ----
+                self.drive = False
+                if self.mav:
+                    try:
+                        if self.sw:
+                            if not self.sw.active:
+                                self.ctl.reset()
+                            self.sw.update(cmd.state)
+                            self.drive = self.sw.drive(cmd, cfg["control"]["max_yaw_rate"])
+                        if cfg["mavlink"]["send_telemetry"] and self.mav.link_ok and res is not None:
+                            self.mav.send_telemetry(res.confidence, res.angle_rad, res.offset)
+                    except Exception:
+                        log.exception("помилка MAVLink (продовжуємо)")
+
+                # ---- відео у браузер ----
+                if t0 - fps_t >= 1.0:
+                    self.fps, fps_n, fps_t = fps_n / (t0 - fps_t), 0, t0
+                if self.frame is not None and t0 - last_web > 1.0 / cfg["debug"]["web_fps"]:
+                    last_web = t0
+                    self._publish()
+
+                period = 1.0 / cfg["mavlink"]["rate_hz"]
+                time.sleep(max(0.0, period - (time.monotonic() - t0)))
+        except KeyboardInterrupt:
+            pass
+        finally:
+            if self.sw and self.sw.active:
+                self.sw._release_outputs()
+                self.mav.set_mode(cfg["switch"]["release_mode"])
+            self.cap.stop()
+        if self.want_restart:
+            log.info("перезапуск програми")
+            os.execv(sys.executable, [sys.executable] + sys.argv)
+
+    def _record(self, frame, n):
+        n_every = self.cfg["debug"]["record_every_n"]
+        if not n_every:
+            self.rec_dir = None
+            return
+        if self.rec_dir is None:
+            self.rec_dir = os.path.join(self.cfg["debug"]["record_dir"], time.strftime("%Y%m%d_%H%M%S"))
+            os.makedirs(self.rec_dir, exist_ok=True)
+            log.info("запис кадрів у %s", self.rec_dir)
+        if n % n_every == 0:
+            cv2.imwrite(os.path.join(self.rec_dir, f"{n:07d}.jpg"), self.frame)
+
+    def _publish(self):
+        cfg, res = self.cfg, self.res
+        view = cfg["debug"]["view"]
+        frame = self.frame
+        if view == "raw" or res is None or res.mask is None:
+            s = cfg["detector"]["proc_width"] / frame.shape[1]
+            vis = cv2.resize(frame, (int(frame.shape[1] * s), int(frame.shape[0] * s)))
+        elif view == "mask":
+            vis = cv2.resize(frame, (res.mask.shape[1], int(frame.shape[0] * res.scale)))
+            vis[:] = 0
+            vis[res.horizon_y:][res.mask > 0] = (255, 255, 255)
+        else:
+            vis = draw_overlay(frame, res, text=False)   # цифри — у панелі «Стан» на сторінці
+        ok, jpg = cv2.imencode(".jpg", vis, [cv2.IMWRITE_JPEG_QUALITY, int(cfg["debug"]["jpeg_quality"])])
+        if ok:
+            self.web.publish(jpg.tobytes())
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--config", default=os.path.join(os.path.dirname(__file__), "config.yaml"))
+    ap.add_argument("--config", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.yaml"))
     ap.add_argument("--source", help="перевизначити RTSP url / шлях до відео")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s")
-
-    cfg = yaml.safe_load(open(args.config))
-    if args.source:
-        cfg["capture"]["url"] = args.source
-
-    cap = LatestFrameCapture(cfg["capture"]).start()
-    det = RoadDetector(cfg["detector"])
-    ctl = RoadController(cfg["control"])
-    web = DebugServer(cfg["debug"]["web_port"])
-
-    mcfg = cfg["mavlink"]
-    mav = sw = None
-    if mcfg["enabled"]:
-        from road_follow.mavlink_link import MavLink
-        from road_follow.autopilot_switch import AutopilotSwitch
-        mav = MavLink(mcfg)
-        if mcfg["control_enabled"]:
-            sw = AutopilotSwitch(cfg["switch"], mav)
-
-    rec_n = cfg["debug"]["record_every_n"]
-    rec_dir = None
-    if rec_n:
-        rec_dir = os.path.join(cfg["debug"]["record_dir"], time.strftime("%Y%m%d_%H%M%S"))
-        os.makedirs(rec_dir, exist_ok=True)
-
-    period = 1.0 / mcfg["rate_hz"]
-    web_period = 1.0 / cfg["debug"]["web_fps"]
-    max_age = cfg["capture"]["max_frame_age_s"]
-    last_seq, last_web, n_frames = 0, 0.0, 0
-    fps_t, fps_n, fps = time.monotonic(), 0, 0.0
-    res = None
-
-    log.info("старт; веб-відладка на порту %d", cfg["debug"]["web_port"])
-    try:
-        while True:
-            t0 = time.monotonic()
-            frame, ts, seq = cap.read()
-            fresh = frame is not None and (t0 - ts) < max_age
-
-            if fresh and seq != last_seq:
-                last_seq = seq
-                res = det.process(frame)
-                n_frames += 1
-                fps_n += 1
-                if rec_dir and n_frames % rec_n == 0:
-                    cv2.imwrite(os.path.join(rec_dir, f"{n_frames:07d}.jpg"), frame)
-            elif not fresh:
-                res = None
-
-            cmd = ctl.update(res) if res is not None else ctl.update(None)
-
-            # ---- MAVLink ----
-            drive = False
-            if mav:
-                try:
-                    if sw:
-                        if not sw.active:
-                            ctl.reset()     # стартуємо з чистого стану при кожному ввімкненні
-                        sw.update(cmd.state)
-                        drive = sw.drive(cmd, cfg["control"]["max_yaw_rate"])
-                    if mcfg["send_telemetry"] and mav.link_ok and res is not None:
-                        mav.send_telemetry(res.confidence, res.angle_rad, res.offset)
-                except Exception:
-                    log.exception("помилка MAVLink (продовжуємо)")
-
-            # ---- відладка ----
-            if t0 - fps_t >= 1.0:
-                fps, fps_n, fps_t = fps_n / (t0 - fps_t), 0, t0
-            if frame is not None and t0 - last_web > web_period:
-                last_web = t0
-                link = f"{mav.mode} armed={int(mav.armed)}" if mav and mav.link_ok else ("no link" if mav else "mav off")
-                if sw:
-                    link += f" | {sw.state} ch{cfg['switch']['channel']}={mav.rc_pwm(cfg['switch']['channel'])}"
-                lines = [f"{cmd.state} yaw {cmd.yaw_rate:+.2f} thr {cmd.thrust:.2f} {'DRIVE' if drive else 'dry'}",
-                         f"{link}  {fps:.1f} fps"]
-                vis = draw_overlay(frame, res, lines) if res is not None else frame
-                ok, jpg = cv2.imencode(".jpg", vis, [cv2.IMWRITE_JPEG_QUALITY, 70])
-                status = {
-                    "state": cmd.state, "drive": drive, "fps": round(fps, 1),
-                    "confidence": round(res.confidence, 3) if res else None,
-                    "angle_deg": round(math.degrees(res.angle_rad), 2) if res else None,
-                    "offset": round(res.offset, 3) if res else None,
-                    "yaw_rate": round(cmd.yaw_rate, 3), "thrust": round(cmd.thrust, 3),
-                    "mode": mav.mode if mav else None, "armed": mav.armed if mav else None,
-                    "switch_state": sw.state if sw else None, "switch_reason": sw.reason if sw else None,
-                }
-                if ok:
-                    web.publish(jpg.tobytes(), status)
-
-            time.sleep(max(0.0, period - (time.monotonic() - t0)))
-    except KeyboardInterrupt:
-        pass
-    finally:
-        if sw and sw.active:
-            sw._release_outputs()
-            mav.set_mode(cfg["switch"]["release_mode"])
-        cap.stop()
+    App(args).run()
 
 
 if __name__ == "__main__":
