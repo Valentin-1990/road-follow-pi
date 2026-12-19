@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+recordings/
+test_out/*
+!test_out/all.jpg

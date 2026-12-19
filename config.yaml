@@ -1,0 +1,89 @@
+# ---------------- Камера ----------------
+capture:
+  # RTSP саб-потік камери (640x360 / 704x576, 10-15 fps) — Pi 4 декодує його легко.
+  url: "rtsp://user:pass@192.168.1.64:554/Streaming/Channels/102"
+  backend: ffmpeg          # ffmpeg | gstreamer (gstreamer = апаратний декодер Pi 4, потрібен OpenCV з apt)
+  gst_pipeline: >-
+    rtspsrc location={url} latency=0 protocols=tcp ! rtph264depay ! h264parse !
+    v4l2h264dec ! videoconvert ! video/x-raw,format=BGR ! appsink drop=true max-buffers=1 sync=false
+  max_frame_age_s: 0.5     # старший кадр = "не бачу дороги"
+
+# ---------------- Детектор дороги ----------------
+detector:
+  proc_width: 320          # кадр масштабується до цієї ширини перед обробкою
+  horizon_frac: 0.45       # все вище цієї частки висоти кадру ігнорується (небо, ліс)
+  hfov_deg: 90             # горизонтальний кут огляду камери
+  camera_center_offset_px: 0   # якщо камера стоїть не по осі платформи (в px proc-кадру, + = вправо)
+  seed_width_frac: 0.30    # зразок "дороги" перед машиною: ширина
+  seed_height_frac: 0.12   #                                 висота (від низу кадру)
+  # мінімальні допуски ознак (більше = толерантніше, але легше "злитися" з узбіччям)
+  l_std_floor: 30          # яскравість: великий допуск = стійкість до тіней/відблисків
+  chroma_std_floor: 4      # колір (нормована хроматичність)
+  texture_std_floor: 6     # текстура (ґрунт/асфальт гладші за траву)
+  mahal_thresh: 12.0       # поріг відстані Махаланобіса (більше = "жирніша" маска)
+  model_alpha: 0.08        # швидкість адаптації кольорової моделі дороги
+  rows: 24                 # скільки рядків сканувати для пошуку центру
+  min_valid_rows: 8
+  min_road_width_frac: 0.12
+  lookahead_frac: 0.45     # точка прицілювання: частка висоти ROI від низу
+  poly_degree: 2
+  vanish_k: 0.15           # де сходиться дорога над ROI (частка висоти ROI); для моделі перспективи
+  smooth_alpha: 0.4        # EMA згладжування кута/зсуву
+
+# ---------------- Регулятор ----------------
+control:
+  k_angle: 1.2             # рад/с на рад кута до точки прицілювання
+  k_angle_d: 0.10
+  k_offset: 0.35           # рад/с на нормований бічний зсув (-1..1)
+  max_yaw_rate: 0.8        # рад/с
+  max_yaw_accel: 2.0       # рад/с^2 (обмеження ривків)
+  cruise_thrust: 0.35      # guided: частка від WP_SPEED; rc_override: частка ходу газу
+  min_thrust_frac: 0.4     # мінімум від cruise на поворотах
+  slowdown_per_rad: 1.5
+  min_confidence: 0.45
+  lost_timeout_s: 0.7      # стільки часу без дороги -> зупинка
+
+# ---------------- MAVLink ----------------
+mavlink:
+  enabled: false           # ФАЗА 1: false — тільки бачення. ФАЗА 2+: true
+  control_enabled: false   # true — дозволити керування (вмикається перемикачем з пульта)
+  # Напряму до польотника по UART:  url: "/dev/serial0"  baud: 115200 (або /dev/ttyACM0 по USB)
+  # Через mavlink-router на Pi #1:  url: "udpin:0.0.0.0:14560"
+  url: "/dev/serial0"
+  baud: 115200
+  source_system: 1         # той самий SYSID, що й у ровера (SYSID_THISMAV)
+  source_component: 191    # MAV_COMP_ID_ONBOARD_COMPUTER
+  rate_hz: 10
+  rc_timeout_s: 0.5        # RC_CHANNELS не приходять стільки часу = пульт втрачено
+  send_telemetry: true     # NAMED_VALUE_FLOAT rf_conf/rf_ang/rf_off у GCS
+
+# ---------------- Перемикач з пульта ----------------
+switch:
+  channel: 7               # RC-канал перемикача (у ArduRover: RC7_OPTION = 0, не MODE_CH!)
+  on_pwm: 1700             # вище = автопілот Pi #2
+  off_pwm: 1300            # нижче = ручне (між ними — гістерезис, стан не міняється)
+  # guided      — SET_ATTITUDE_TARGET у GUIDED: ровер сам тримає швидкість, потрібен GPS/EKF
+  # rc_override — підміна каналів керма/газу в MANUAL: GPS не потрібен, газ "відкритий"
+  method: guided
+  auto_mode: GUIDED        # для method: guided
+  release_mode: MANUAL     # куди повертати, коли перемикач опущено
+  rc_loss_mode: HOLD       # якщо пропали дані з пульта під час роботи
+  require_armed: true
+  engage_timeout_s: 3.0
+  road_lost_hold_s: 2.0    # дорогу не видно стільки часу після зупинки -> HOLD
+  rc_override:
+    steer_ch: 1
+    steer_trim: 1500
+    steer_span: 400        # PWM при максимальному повороті (max_yaw_rate)
+    steer_reversed: false
+    throttle_ch: 3
+    throttle_trim: 1500    # для реверсивного газу; якщо газ 1000..2000 без реверсу — 1000
+    throttle_span: 500     # thrust 1.0 = trim + span
+    throttle_reversed: false
+
+# ---------------- Відладка ----------------
+debug:
+  web_port: 8080           # http://<pi2>:8080 — відео з накладеною маскою
+  web_fps: 8
+  record_dir: "recordings" # збір кадрів для майбутнього датасету
+  record_every_n: 0        # 0 = не записувати; 15 = кожен 15-й кадр
