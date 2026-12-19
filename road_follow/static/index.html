@@ -56,6 +56,10 @@ textarea{min-height:70px;font-family:ui-monospace,monospace;font-size:12px}
 .def{font-size:11px;color:var(--dim)}
 .def a{color:var(--acc);cursor:pointer;margin-left:4px}
 .err{color:var(--bad);font-size:12px;margin-top:3px}
+.cams{background:#121a21;border:1px solid var(--line);border-radius:6px;padding:10px;margin-bottom:10px}
+.cam{display:flex;gap:8px;align-items:center;justify-content:space-between;padding:6px 0;border-top:1px solid var(--line)}
+.cam:first-of-type{border-top:0}.cam small{color:var(--dim);display:block;word-break:break-all}
+.camerr{color:var(--bad);font-size:12px;margin-top:6px}
 .banner{padding:8px 12px;border-radius:6px;margin:0 12px;display:none;gap:10px;align-items:center;flex-wrap:wrap}
 .banner.show{display:flex}
 .banner.warn{background:#2a2410;border:1px solid #5a4a1c}.banner.lock{background:#2a1414;border:1px solid #5a2727}
@@ -134,6 +138,10 @@ function renderTabs(){const t=$('tabs');t.innerHTML='';for(const s of schema.sec
 
 function renderFields(){
  const sec=schema.sections.find(s=>s.id===tab)||schema.sections[0];const box=$('fields');box.innerHTML='';
+ if(sec.id==='capture'){const c=document.createElement('div');c.className='cams';c.innerHTML=
+  `<div class="row" style="justify-content:space-between"><b>Підключені камери</b><button id="b_scan">🔍 Знайти камери</button></div>
+   <div id="camList" class="help">Натисніть «Знайти камери», щоб побачити USB і CSI камери на Pi.</div>
+   <div id="camErr" class="camerr"></div>`;box.appendChild(c);$('b_scan').onclick=scanCams;showCamErr()}
  for(const f of sec.fields){const v=values[f.key]||{};const d=document.createElement('div');d.className='field';d.id='f_'+f.key;
   const ap=APPLY[f.apply];
   d.innerHTML=`<div class="flabel"><b>${f.label}</b>${f.apply!=='live'?`<span class="badge ${ap[1]}">${ap[0]}</span>`:''}
@@ -141,7 +149,23 @@ function renderFields(){
    <span class="badge mod" style="display:none">змінено</span></div><div class="ctl"></div>
    <div class="def"></div>${f.help?`<div class="help">${f.help}</div>`:''}<div class="err"></div>`;
   box.appendChild(d);buildControl(f,d.querySelector('.ctl'),v.value);updateFieldMeta(f)}
- applyLock()}
+ applyShowIf();applyLock()}
+function applyShowIf(){if(!schema)return;for(const sec of schema.sections)for(const f of sec.fields){if(!f.show_if)continue;
+ const d=document.querySelector(`[id="f_${f.key}"]`);if(!d)continue;
+ const vis=Object.entries(f.show_if).every(([k,allowed])=>allowed.map(String).includes(String(values[k]?.value)));
+ d.style.display=vis?'':'none'}}
+async function scanCams(){const l=$('camList');l.textContent='Пошук…';let r;try{r=await api('/api/cameras')}catch(e){l.textContent='помилка';return}
+ let h='';const cur=values['capture.source'].value;
+ for(const u of r.usb)h+=`<div class="cam"><div>📷 USB: ${u.name}<small>${u.device}</small></div>
+   <button data-src="usb" data-dev="${u.device}">Використати</button></div>`;
+ for(const c of r.csi)h+=`<div class="cam"><div>🎞 CSI #${c.num}: ${c.model}</div>
+   <button data-src="csi" data-num="${c.num}">Використати</button></div>`;
+ if(!r.usb.length&&!r.csi.length)h='<div class="help">USB і CSI камер не знайдено. Перевірте підключення (CSI — тільки при вимкненому живленні) і натисніть ще раз.</div>';
+ if(r.csi_note)h+=`<div class="help">CSI: ${r.csi_note}</div>`;
+ l.innerHTML=h;for(const b of l.querySelectorAll('button'))b.onclick=async()=>{
+  const ch=b.dataset.src==='usb'?{'capture.usb_device':b.dataset.dev,'capture.source':'usb'}:{'capture.csi_camera':+b.dataset.num,'capture.source':'csi'};
+  const res=await api('/api/set',ch);const e=Object.values(res.errors||{});toast(e.length?'⚠ '+e[0]:'Камеру вибрано — перепідключення…');setTimeout(refreshValues,300)}}
+function showCamErr(){const e=$('camErr');if(e)e.textContent=status.camera_error?('Камера: '+status.camera_error):''}
 
 function buildControl(f,el,val){
  const send=(x)=>setValue(f.key,x);
@@ -176,6 +200,7 @@ async function setValue(key,val){
  setTimeout(refreshValues,250)}
 async function refreshValues(){const s=await api('/api/schema');values=s.values;
  for(const sec of schema.sections)for(const f of sec.fields){if(sec.id===tab){setControl(f,values[f.key].value);updateFieldMeta(f)}}
+ applyShowIf()
  $('viewSel').value=values['debug.view'].value}
 
 async function act(name){if(name==='restart'&&!confirm('Перезапустити програму? Відео пропаде на кілька секунд.'))return;
@@ -196,14 +221,15 @@ async function poll(){
  const swc={ACTIVE:'ok',ENGAGING:'warn',RELEASING:'warn',BLOCKED:'bad',OFF:'',WAIT_LOW:'warn'}[s.switch_state]??'';
  chip('c_sw',s.control_enabled?('Автопілот: '+s.switch_state):(s.mavlink?'Керування вимкнено':'MAVLink вимкнено'),swc);
  chip('c_mode',s.mavlink?(s.link_ok?`${s.mode}${s.armed?' · ARMED':''}`:'немає зв\'язку з ровером'):'—',s.mavlink?(s.link_ok?(s.armed?'warn':''):'bad'):'');
- chip('c_road',!s.camera?'немає камери':(s.road_ok?`дорога ${Math.round(s.confidence*100)}%`:'дороги не видно'),!s.camera?'bad':(s.road_ok&&s.confidence>0.6?'ok':'warn'));
+ chip('c_road',!s.camera?(s.camera_error?'камера: помилка':'немає камери'):(s.road_ok?`дорога ${Math.round(s.confidence*100)}%`:'дороги не видно'),!s.camera?'bad':(s.road_ok&&s.confidence>0.6?'ok':'warn'));
  chip('c_fps',`${s.fps} fps${s.cpu_temp?` · ${s.cpu_temp}°C`:''}`,s.cpu_temp>75?'bad':'');
+ showCamErr();$('c_road').title=s.camera_source||s.camera_error||'';
  $('stats').innerHTML=[
   stat('Впевненість',s.confidence==null?'—':s.confidence.toFixed(2),s.confidence??0),
   stat('Кут, °',fmt(s.angle_deg)),stat('Зсув',fmt(s.offset)),
   stat('Команда',fmt(s.cmd_state)),stat('Поворот, рад/с',fmt(s.yaw_rate)),stat('Газ',fmt(s.thrust),s.thrust??0),
   stat('Керує зараз',s.drive?'ТАК':'ні'),stat('Причина',s.switch_reason||'—'),
-  stat('Навантаження',fmt(s.load)),stat('Запис',s.recording?'йде':'ні')].join('');
+  stat('Камера',s.camera_source||'—'),stat('Навантаження',fmt(s.load)),stat('Запис',s.recording?'йде':'ні')].join('');
  $('b_rec').textContent=s.recording?'⏹ Зупинити запис':'⏺ Запис кадрів';
  if(s.rc){$('rcPanel').style.display='';const on=values['switch.on_pwm']?.value,off=values['switch.off_pwm']?.value;
   const pos=p=>((p-900)/1200*100).toFixed(1);let h='';

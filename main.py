@@ -34,9 +34,20 @@ def cpu_temp():
         return None
 
 
+def source_overrides(src):
+    """--source: rtsp://..., файл, /dev/videoN, число (USB) або csi / csi:N."""
+    if src.startswith(("rtsp://", "rtsps://", "http://", "https://")):
+        return {"capture.source": "rtsp", "capture.url": src}
+    if src.startswith("csi"):
+        return {"capture.source": "csi", "capture.csi_camera": int(src.partition(":")[2] or 0)}
+    if src.startswith("/dev/") or src.isdigit():
+        return {"capture.source": "usb", "capture.usb_device": src}
+    return {"capture.source": "file", "capture.file": src}
+
+
 class App:
     def __init__(self, args):
-        cli = {"capture.url": args.source} if args.source else {}
+        cli = source_overrides(args.source) if args.source else {}
         self.settings = Settings(args.config, cli)
         self.cfg = cfg = self.settings.cfg
         self.pending = queue.Queue()
@@ -118,7 +129,8 @@ class App:
         st = {
             "fps": round(self.fps, 1), "cpu_temp": cpu_temp(),
             "load": round(os.getloadavg()[0], 2) if hasattr(os, "getloadavg") else None,
-            "camera": self.frame is not None,
+            "camera": self.frame is not None and time.monotonic() - self.cap.read()[1] < 2,
+            "camera_source": self.cap.source_name, "camera_error": self.cap.error,
             "road_ok": bool(res and res.ok), "confidence": round(res.confidence, 3) if res else None,
             "angle_deg": round(math.degrees(res.angle_rad), 1) if res else None,
             "offset": round(res.offset, 3) if res else None,
@@ -211,9 +223,12 @@ class App:
                 # ---- відео у браузер ----
                 if t0 - fps_t >= 1.0:
                     self.fps, fps_n, fps_t = fps_n / (t0 - fps_t), 0, t0
-                if self.frame is not None and t0 - last_web > 1.0 / cfg["debug"]["web_fps"]:
+                if t0 - last_web > 1.0 / cfg["debug"]["web_fps"]:
                     last_web = t0
-                    self._publish()
+                    if self.frame is not None and t0 - ts < 2.0:
+                        self._publish()
+                    else:
+                        self._publish_placeholder()
 
                 period = 1.0 / cfg["mavlink"]["rate_hz"]
                 time.sleep(max(0.0, period - (time.monotonic() - t0)))
@@ -239,6 +254,17 @@ class App:
             log.info("запис кадрів у %s", self.rec_dir)
         if n % n_every == 0:
             cv2.imwrite(os.path.join(self.rec_dir, f"{n:07d}.jpg"), self.frame)
+
+    def _publish_placeholder(self):
+        """Заглушка замість замороженого кадру, коли камери немає."""
+        img = np.full((240, 320, 3), 30, np.uint8)
+        cv2.putText(img, "NO CAMERA", (70, 100), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (80, 80, 255), 2, cv2.LINE_AA)
+        # OpenCV не малює кирилицю — причину показує сторінка (поле «Камера: ...»)
+        cv2.putText(img, f"source: {self.cfg['capture']['source']}", (70, 140),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1, cv2.LINE_AA)
+        ok, jpg = cv2.imencode(".jpg", img)
+        if ok:
+            self.web.publish(jpg.tobytes())
 
     def _publish(self):
         cfg, res = self.cfg, self.res

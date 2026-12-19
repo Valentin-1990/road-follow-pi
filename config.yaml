@@ -1,11 +1,27 @@
 # ---------------- Камера ----------------
 capture:
-  # RTSP саб-потік камери (640x360 / 704x576, 10-15 fps) — Pi 4 декодує його легко.
+  source: rtsp             # rtsp | usb | csi | file
+  # --- rtsp: IP-камера. Саб-потік 640x360 / 704x576, 10-15 fps, H.264
   url: "rtsp://user:pass@192.168.1.64:554/Streaming/Channels/102"
   backend: ffmpeg          # ffmpeg | gstreamer (gstreamer = апаратний декодер Pi 4, потрібен OpenCV з apt)
   gst_pipeline: >-
     rtspsrc location={url} latency=0 protocols=tcp ! rtph264depay ! h264parse !
     v4l2h264dec ! videoconvert ! video/x-raw,format=BGR ! appsink drop=true max-buffers=1 sync=false
+  # --- usb: USB-камера (краще стабільний шлях /dev/v4l/by-id/... — не міняється після перезавантаження)
+  usb_device: "/dev/video0"
+  usb_fourcc: MJPG         # MJPG (менше навантаження на USB) | YUYV | auto
+  # --- csi: камера Raspberry Pi на шлейфі (v1/v2/v3/HQ), через Picamera2
+  csi_camera: 0            # номер камери (на Pi 4 — завжди 0)
+  # --- usb і csi: бажаний розмір і частота кадрів
+  width: 640
+  height: 480
+  fps: 15
+  # --- file: відеофайл для тестів
+  file: "test.mp4"
+  # --- для всіх джерел
+  rotate: 0                # 0 | 90 | 180 | 270 — якщо камера встановлена догори дриґом/набік
+  flip: none               # none | horizontal | vertical
+  swap_rb: false           # якщо дорога "синя", а небо "жовте" — поміняти червоний і синій
   max_frame_age_s: 0.5     # старший кадр = "не бачу дороги"
 
 # ---------------- Детектор дороги ----------------

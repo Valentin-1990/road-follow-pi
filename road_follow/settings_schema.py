@@ -5,6 +5,7 @@ apply:
   capture  — камера перепідключиться автоматично
   restart  — потрібен перезапуск програми (кнопка на сторінці)
 lock: True — не можна змінювати, поки Pi керує ровером (стан ACTIVE)
+show_if: {"шлях": [значення]} — поле показується тільки коли інший параметр має одне з цих значень
 """
 
 ROVER_MODES = ["MANUAL", "ACRO", "STEERING", "HOLD", "LOITER", "GUIDED", "SMART_RTL", "RTL"]
@@ -16,15 +17,45 @@ def F(key, kind, label, help="", apply="live", lock=False, **kw):
     return d
 
 
+RTSP = {"capture.source": ["rtsp"]}
+LOCAL = {"capture.source": ["usb", "csi"]}
+OVR = {"switch.method": ["rc_override"]}
+
 SECTIONS = [
     dict(id="capture", title="Камера", fields=[
-        F("capture.url", "str", "RTSP адреса / файл",
-          "rtsp://логін:пароль@IP:554/... — краще саб-потік 640x360, 10–15 fps. Можна шлях до відеофайлу.",
-          apply="capture", lock=True, secret=True),
-        F("capture.backend", "choice", "Декодер", "ffmpeg — програмний; gstreamer — апаратний декодер Pi 4 (OpenCV з apt).",
-          apply="capture", lock=True, choices=["ffmpeg", "gstreamer"]),
+        F("capture.source", "choice", "Джерело відео",
+          "rtsp — IP-камера; usb — USB-камера; csi — камера Pi на шлейфі; file — відеофайл для тестів. "
+          "Кнопка «Знайти камери» вгорі показує, що підключено.",
+          apply="capture", lock=True, choices=["rtsp", "usb", "csi", "file"]),
+        F("capture.url", "str", "RTSP адреса",
+          "rtsp://логін:пароль@IP:554/... — краще саб-потік 640x360, 10–15 fps, H.264.",
+          apply="capture", lock=True, secret=True, show_if=RTSP),
+        F("capture.backend", "choice", "Декодер", "ffmpeg — програмний; gstreamer — апаратний декодер Pi 4.",
+          apply="capture", lock=True, choices=["ffmpeg", "gstreamer"], show_if=RTSP),
         F("capture.gst_pipeline", "text", "GStreamer pipeline", "{url} підставляється автоматично.",
-          apply="capture", lock=True),
+          apply="capture", lock=True, show_if={"capture.source": ["rtsp"], "capture.backend": ["gstreamer"]}),
+        F("capture.usb_device", "str", "USB пристрій",
+          "/dev/video0 або стабільний /dev/v4l/by-id/... (не міняється після перезавантаження).",
+          apply="capture", lock=True, show_if={"capture.source": ["usb"]}),
+        F("capture.usb_fourcc", "choice", "Формат USB",
+          "MJPG — стиснений, дозволяє більше fps і роздільність; YUYV — без стиснення; auto — як дасть камера.",
+          apply="capture", lock=True, choices=["MJPG", "YUYV", "auto"], show_if={"capture.source": ["usb"]}),
+        F("capture.csi_camera", "int", "Номер CSI камери", "На Pi 4 один роз'єм — 0.",
+          apply="capture", lock=True, min=0, max=3, step=1, show_if={"capture.source": ["csi"]}),
+        F("capture.width", "int", "Ширина кадру, px",
+          "Для обробки достатньо 640. Камера може підібрати найближчий підтримуваний розмір.",
+          apply="capture", lock=True, min=160, max=1920, step=16, show_if=LOCAL),
+        F("capture.height", "int", "Висота кадру, px", apply="capture", lock=True,
+          min=120, max=1080, step=8, show_if=LOCAL),
+        F("capture.fps", "float", "Кадрів/с", "10–15 достатньо; більше — більше навантаження.",
+          apply="capture", lock=True, min=1, max=60, step=1, show_if=LOCAL),
+        F("capture.file", "str", "Відеофайл", "Шлях до файлу на Pi (крутиться по колу).",
+          apply="capture", lock=True, show_if={"capture.source": ["file"]}),
+        F("capture.rotate", "choice", "Поворот, °", "Якщо камера встановлена догори дриґом або набік.",
+          apply="capture", choices=[0, 90, 180, 270]),
+        F("capture.flip", "choice", "Дзеркало", apply="capture", choices=["none", "horizontal", "vertical"]),
+        F("capture.swap_rb", "bool", "Поміняти червоний і синій",
+          "Якщо на відео дорога синювата, а трава фіолетова.", apply="capture"),
         F("capture.max_frame_age_s", "float", "Макс. вік кадру, с",
           "Старший кадр вважається «дороги не бачу».", min=0.1, max=3, step=0.05),
     ]),
@@ -88,21 +119,24 @@ SECTIONS = [
         F("switch.method", "choice", "Спосіб керування",
           "guided — GUIDED + SET_ATTITUDE_TARGET (потрібен GPS); rc_override — MANUAL + підміна каналів (без GPS).",
           lock=True, choices=["guided", "rc_override"]),
-        F("switch.auto_mode", "choice", "Режим автопілота (guided)", lock=True, choices=["GUIDED"]),
+        F("switch.auto_mode", "choice", "Режим автопілота (guided)", lock=True, choices=["GUIDED"],
+          show_if={"switch.method": ["guided"]}),
         F("switch.release_mode", "choice", "Режим при вимкненні", lock=True, choices=ROVER_MODES),
         F("switch.rc_loss_mode", "choice", "Режим при втраті пульта", lock=True, choices=ROVER_MODES),
         F("switch.require_armed", "bool", "Вмикати тільки якщо armed", lock=True),
         F("switch.engage_timeout_s", "float", "Тайм-аут перемикання режиму, с", lock=True, min=0.5, max=10, step=0.5),
         F("switch.road_lost_hold_s", "float", "Без дороги -> HOLD через, с", min=0.5, max=20, step=0.5),
-        F("switch.rc_override.steer_ch", "int", "rc_override: канал керма", lock=True, min=1, max=18, step=1),
-        F("switch.rc_override.steer_trim", "int", "rc_override: кермо центр, PWM", lock=True, min=900, max=2100, step=5),
-        F("switch.rc_override.steer_span", "int", "rc_override: кермо хід, PWM", lock=True, min=0, max=600, step=5),
-        F("switch.rc_override.steer_reversed", "bool", "rc_override: реверс керма", lock=True),
-        F("switch.rc_override.throttle_ch", "int", "rc_override: канал газу", lock=True, min=1, max=18, step=1),
+        F("switch.rc_override.steer_ch", "int", "rc_override: канал керма", lock=True, min=1, max=18, step=1, show_if=OVR),
+        F("switch.rc_override.steer_trim", "int", "rc_override: кермо центр, PWM", lock=True, min=900, max=2100, step=5, show_if=OVR),
+        F("switch.rc_override.steer_span", "int", "rc_override: кермо хід, PWM", lock=True, min=0, max=600, step=5, show_if=OVR),
+        F("switch.rc_override.steer_reversed", "bool", "rc_override: реверс керма", lock=True, show_if=OVR),
+        F("switch.rc_override.throttle_ch", "int", "rc_override: канал газу", lock=True, min=1, max=18, step=1, show_if=OVR),
         F("switch.rc_override.throttle_trim", "int", "rc_override: газ нуль, PWM",
-          "1500 для реверсивного газу, 1000 без реверсу.", lock=True, min=900, max=2100, step=5),
-        F("switch.rc_override.throttle_span", "int", "rc_override: газ хід, PWM", lock=True, min=0, max=1000, step=5),
-        F("switch.rc_override.throttle_reversed", "bool", "rc_override: реверс газу", lock=True),
+          "1500 для реверсивного газу, 1000 без реверсу.", lock=True, min=900, max=2100, step=5, show_if=OVR),
+        F("switch.rc_override.throttle_span", "int", "rc_override: газ хід, PWM",
+          "PWM при повному газі = нуль + хід. Газ від Pi = нуль + «Швидкість руху» × хід. "
+          "Реверсивний: RC3_MAX − RC3_TRIM (≈500); без реверсу: RC3_MAX − RC3_MIN (≈1000).", lock=True, min=0, max=1000, step=5, show_if=OVR),
+        F("switch.rc_override.throttle_reversed", "bool", "rc_override: реверс газу", lock=True, show_if=OVR),
     ]),
     dict(id="mavlink", title="MAVLink", fields=[
         F("mavlink.enabled", "bool", "MAVLink увімкнено", "Вимкнено — тільки бачення, без зв'язку з ровером.",

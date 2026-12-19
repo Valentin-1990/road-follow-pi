@@ -19,9 +19,16 @@ step "1/6 Системні пакети (OpenCV з GStreamer, ffmpeg, git)"
 sudo apt-get update
 sudo apt-get install -y \
   python3-opencv python3-numpy python3-yaml python3-venv python3-pip \
-  ffmpeg git \
+  ffmpeg git v4l-utils \
   gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
   gstreamer1.0-plugins-bad gstreamer1.0-libav
+
+# CSI-камери (шлейф): Picamera2 є тільки в репозиторії Raspberry Pi OS
+if apt-cache show python3-picamera2 >/dev/null 2>&1; then
+  sudo apt-get install -y python3-picamera2 rpicam-apps-lite || sudo apt-get install -y python3-picamera2
+else
+  echo "python3-picamera2 недоступний (не Raspberry Pi OS?) — CSI-камери працювати не будуть"
+fi
 
 step "2/6 Віртуальне середовище Python + pymavlink"
 # --system-site-packages: OpenCV/numpy беруться з apt (з апаратним декодером), pymavlink — з pip
@@ -35,6 +42,11 @@ sudo usermod -aG dialout,video "$RUN_USER"
 step "4/6 Перевірка бібліотек"
 "$DIR/.venv/bin/python" - <<'PY'
 import re, cv2, numpy, yaml, pymavlink
+try:
+    import picamera2  # noqa: F401
+    print("picamera2: є (CSI-камери доступні)")
+except ImportError:
+    print("picamera2: немає (CSI-камери недоступні)")
 gst = "так" if re.search(r"GStreamer:\s+YES", cv2.getBuildInformation()) else "ні (backend: gstreamer не працюватиме)"
 print(f"OpenCV {cv2.__version__}, numpy {numpy.__version__}, GStreamer в OpenCV: {gst}")
 PY

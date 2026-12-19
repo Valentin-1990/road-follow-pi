@@ -5,6 +5,7 @@
   GET  /snapshot.jpg     поточний кадр камери без розмітки (для офлайн-налаштування)
   GET  /api/status       стан (JSON)
   GET  /api/schema       опис і значення всіх налаштувань
+  GET  /api/cameras      знайдені USB і CSI камери
   POST /api/set          {"path": value, ...}  — застосувати одразу
   POST /api/action       {"name": "save|revert|defaults|restart|reset_model"}
   GET  /api/config.yaml  повна поточна конфігурація
@@ -73,6 +74,9 @@ class WebServer:
                     return self._stream()
                 if path == "/api/status":
                     return self._send(200, app.status())
+                if path == "/api/cameras":
+                    from .capture import discover_cameras
+                    return self._send(200, discover_cameras())
                 if path == "/api/schema":
                     return self._send(200, app.schema())
                 if path == "/api/config.yaml":
