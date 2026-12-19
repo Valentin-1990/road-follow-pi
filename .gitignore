@@ -6,3 +6,6 @@ test_out/*
 config.local.yaml
 *.local.yaml
 .venv/
+runs_obstacles/
+runs/
+dataset/

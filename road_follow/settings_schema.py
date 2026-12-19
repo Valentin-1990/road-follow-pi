@@ -21,6 +21,7 @@ RTSP = {"capture.source": ["rtsp"]}
 LOCAL = {"capture.source": ["usb", "csi"]}
 OVR = {"switch.method": ["rc_override"]}
 THERM = {"thermal.enabled": [True]}
+OBS = {"obstacles.enabled": [True]}
 
 SECTIONS = [
     dict(id="capture", title="Камера", fields=[
@@ -209,6 +210,51 @@ SECTIONS = [
         F("mavlink.rc_timeout_s", "float", "Тайм-аут пульта, с",
           "Стільки без RC_CHANNELS = пульт втрачено.", lock=True, min=0.2, max=3, step=0.1),
         F("mavlink.send_telemetry", "bool", "Слати rf_conf/rf_ang/rf_off у GCS"),
+    ]),
+    dict(id="obstacles", title="Перешкоди", fields=[
+        F("obstacles.enabled", "bool", "Виявляти перешкоди (нейромережа)",
+          "Модель шукає перешкоди в коридорі перед ровером: далеко — об'їзд, близько — стоп. "
+          "Стандартна модель знає людей, тварин, техніку; ями, рови, колоди — тільки своя навчена модель.",
+          apply="restart", lock=True),
+        F("obstacles.model", "str", "Файл моделі (ONNX)", "Відносно папки програми, напр. models/yolo11n_320.onnx.",
+          apply="restart", lock=True, show_if=OBS),
+        F("obstacles.input_size", "int", "Розмір входу", "Менше — швидше, але гірше бачить дрібне/далеке.",
+          apply="restart", lock=True, min=160, max=640, step=32, show_if=OBS),
+        F("obstacles.threads", "int", "Потоків процесора", apply="restart", lock=True, min=1, max=4, step=1,
+          show_if=OBS),
+        F("obstacles.rate_hz", "float", "Частота моделі, Гц", min=0.5, max=15, step=0.5, show_if=OBS),
+        F("obstacles.conf", "float", "Мін. впевненість", min=0.1, max=0.9, step=0.05, show_if=OBS),
+        F("obstacles.classes", "str", "Класи-перешкоди",
+          "Через кому, як у моделі (англ. для стандартної). Порожньо — всі.", show_if=OBS),
+        F("obstacles.corridor_width", "float", "Ширина коридору",
+          "Ширина ровера з запасом біля низу кадру, частка ширини кадру (біла трапеція на відео).",
+          min=0.1, max=1.0, step=0.02, show_if=OBS),
+        F("obstacles.warn_near", "float", "Об'їзд з близькості", "0 — горизонт, 1 — низ кадру.",
+          min=0.05, max=0.95, step=0.05, show_if=OBS),
+        F("obstacles.stop_near", "float", "Стоп з близькості", min=0.2, max=1.0, step=0.05, show_if=OBS),
+        F("obstacles.avoid_zone", "float", "Зона пошуку проїзду, разів", min=1.0, max=6, step=0.25, show_if=OBS),
+        F("obstacles.stay_on_road", "bool", "Об'їжджати тільки по дорозі", show_if=OBS),
+        F("obstacles.pass_margin", "float", "Запас при об'їзді", "У півширинах коридору від краю перешкоди.",
+          min=1.0, max=3.0, step=0.1, show_if=OBS),
+        F("obstacles.k_avoid", "float", "Сила об'їзду", "рад/с повороту на рад кута до точки проїзду.",
+          min=0, max=5, step=0.1, show_if=OBS),
+        F("obstacles.return_zone", "float", "Не повертати, поки перешкода ближче",
+          "У півширинах коридору збоку від центру.", min=1.0, max=5, step=0.1, show_if=OBS),
+        F("obstacles.pass_s", "float", "Після об'їзду не повертати, с",
+          "Камера не бачить перешкоду збоку. Збільште для довгих перешкод (авто ~4.5 м) або повільного руху.", min=0, max=5, step=0.1, show_if=OBS),
+        F("obstacles.avoid_max_yaw_frac", "float", "Макс. поворот об'їзду", "Частка від макс. швидкості повороту.",
+          min=0, max=1, step=0.05, show_if=OBS),
+        F("obstacles.avoid_slow", "float", "Газ під час об'їзду", min=0, max=1, step=0.05, show_if=OBS),
+        F("obstacles.confirm_n", "int", "Підтвердження, результатів", min=1, max=5, step=1, show_if=OBS),
+        F("obstacles.clear_s", "float", "Після зникнення чекати, с", min=0, max=10, step=0.5, show_if=OBS),
+        F("obstacles.max_age_s", "float", "Макс. вік результату, с", min=0.3, max=5, step=0.1, show_if=OBS),
+        F("obstacles.no_data_action", "choice", "Якщо модель не працює",
+          "stop — стояти (безпечніше); ignore — їхати без перевірки перешкод.",
+          choices=["stop", "ignore"], show_if=OBS),
+        F("obstacles.on_block", "choice", "При перешкоді на шляху",
+          "wait — стояти і чекати, поки звільниться; hold — одразу HOLD.", choices=["wait", "hold"], show_if=OBS),
+        F("obstacles.block_timeout_s", "float", "Чекати до HOLD, с", min=1, max=300, step=1,
+          show_if={"obstacles.enabled": [True], "obstacles.on_block": ["wait"]}),
     ]),
     dict(id="stream", title="RTSP стрім", fields=[
         F("stream.enabled", "bool", "RTSP-стрім у локальну мережу",

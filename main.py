@@ -19,8 +19,9 @@ import cv2
 import numpy as np
 
 from road_follow.capture import LatestFrameCapture
-from road_follow.controller import RoadController
+from road_follow.controller import Command, RoadController
 from road_follow.detector import RoadDetector, draw_overlay
+from road_follow.obstacles import AvoidPlanner, Decision, apply_decision, draw_obstacles
 from road_follow.settings import Settings, set_path
 from road_follow.settings_schema import SECTIONS, FIELDS
 from road_follow.target import PointTracker
@@ -73,6 +74,12 @@ class App:
         self.ctl = RoadController(cfg["control"])
         self.ctl_t = RoadController(cfg["control"])     # окремий регулятор для їзди до точки
         self.tracker = PointTracker(cfg["target"], cfg["detector"])
+        self.avoid = AvoidPlanner()
+        self.obs_last = "CLEAR"
+        self.obs_net = None
+        if cfg["obstacles"]["enabled"]:
+            from road_follow.obstacles import ObstacleNet
+            self.obs_net = ObstacleNet(cfg["obstacles"])
         self.mav = self.sw = None
         if cfg["mavlink"]["enabled"]:
             from road_follow.mavlink_link import MavLink
@@ -235,10 +242,21 @@ class App:
                        "clients": self.rtsp.clients if self.rtsp else 0,
                        "active": bool(self.rtsp and self.rtsp.active),
                        "error": self.rtsp.error if self.rtsp else None},
+            "obstacles": self._obs_status(),
             "unsaved": self.settings.unsaved(),
             "restart_needed": sorted(self.settings.restart_needed),
         }
         return st
+
+    def _obs_status(self):
+        n = self.obs_net
+        if n is None:
+            return {"enabled": False}
+        d, lt = self.avoid.decision, n.latest
+        return {"enabled": True, "error": n.error, "state": d.state, "reason": d.reason,
+                "infer_ms": round(lt.infer_ms), "age_s": round(time.monotonic() - lt.t, 1) if lt.t else None,
+                "count": len(self.avoid.items),
+                "items": [f"{o.name} {o.conf:.2f}" for o in self.avoid.items[:6]]}
 
     # ================= застосування змін (у головному потоці) =================
     def _apply_pending(self):
@@ -299,6 +317,34 @@ class App:
             self.last_msg = self.tracker.state
         return tres
 
+    def _obstacle_step(self, cmd, now):
+        """Перешкоди: об'їзд (додатковий поворот + менше газу) або стоп (нуль, стан OBSTACLE)."""
+        oc = self.cfg["obstacles"]
+        if self.obs_net is None:
+            self.avoid.decision = Decision("OFF")
+            return cmd
+        of = self.obs_net.latest if self.obs_net.ok else None
+        ign = None
+        if self.task == "target" and self.tracker.state != "NONE" and self.tracker.W:
+            ign = (self.tracker.x / self.tracker.W, self.tracker.y / self.tracker.H)
+        dc = self.cfg["detector"]
+        d = self.avoid.update(of, now, oc, dc["horizon_frac"], self.res, ign, dc["hfov_deg"])
+        cmd = apply_decision(cmd, d, oc, self.cfg["control"]["max_yaw_rate"])
+        if d.state != self.obs_last and self.sw is not None and self.sw.state == "ACTIVE" \
+                and d.state in ("AVOID", "BLOCK", "NO_DATA") and self.mav and self.mav.link_ok:
+            side = {-1: "left", 1: "right"}.get(d.side, "")
+            self.mav.statustext({"AVOID": f"RF obstacle: avoid {side}", "BLOCK": "RF obstacle: stop",
+                                 "NO_DATA": "RF obstacle model: no data"}[d.state])
+        self.obs_last = d.state if (self.sw is not None and self.sw.state == "ACTIVE") else "CLEAR"
+        stopped = d.thrust_k <= 0.0
+        if stopped and self.sw is not None and self.sw.state == "ACTIVE":
+            if oc["on_block"] == "hold" or now - d.since > oc["block_timeout_s"]:
+                log.warning("перешкода: %s -> HOLD", d.reason)
+                self.sw.finish("obstacle -> HOLD")
+                if self.mav and self.mav.link_ok:
+                    self.mav.statustext("RF obstacle -> HOLD")
+        return cmd
+
     def run(self):
         cfg = self.cfg
         last_seq, last_web, n_frames, ts = 0, 0.0, 0, 0.0
@@ -317,6 +363,8 @@ class App:
                     last_seq = seq
                     self.frame = frame
                     self.res = self.det.process(frame)
+                    if self.obs_net is not None and self.obs_net.ok:
+                        self.obs_net.submit(frame, ts)
                     if self.task == "target":
                         tres = self._target_step()
                     n_frames += 1
@@ -334,6 +382,7 @@ class App:
                         cmd = self.ctl_t.update(tres if fresh else None)
                 else:
                     cmd = self.ctl.update(self.res)
+                cmd = self._obstacle_step(cmd, t0)
                 self.cmd = cmd
 
                 # ---- MAVLink ----
@@ -374,6 +423,8 @@ class App:
         except KeyboardInterrupt:
             pass
         finally:
+            if self.obs_net is not None:
+                self.obs_net.stop()
             if self.sw and self.sw.active:
                 self.sw._release_outputs()
                 self.mav.set_mode(cfg["switch"]["release_mode"])
@@ -396,7 +447,13 @@ class App:
 
     def _overlay(self, out_width=None):
         tr = self.tracker if self.tracker.state != "NONE" else None
-        return draw_overlay(self.display(self.frame), self.res, text=False, out_width=out_width, tracker=tr)
+        img = draw_overlay(self.display(self.frame), self.res, text=False, out_width=out_width, tracker=tr)
+        return self._draw_obs(img)
+
+    def _draw_obs(self, img):
+        if self.obs_net is not None:
+            draw_obstacles(img, self.avoid, self.cfg["obstacles"], self.cfg["detector"]["horizon_frac"])
+        return img
 
     def _publish_placeholder(self):
         """Заглушка замість замороженого кадру, коли камери немає."""
@@ -421,6 +478,7 @@ class App:
             vis = cv2.resize(frame, (pw, int(frame.shape[0] * pw / frame.shape[1])))
             if self.tracker.state != "NONE":
                 self.tracker.draw(vis, pw / max(1, self.tracker.W))
+            self._draw_obs(vis)
         else:
             vis = self._overlay()
         ok, jpg = cv2.imencode(".jpg", vis, [cv2.IMWRITE_JPEG_QUALITY, int(cfg["debug"]["jpeg_quality"])])

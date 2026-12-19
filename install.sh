@@ -31,11 +31,16 @@ else
   echo "python3-picamera2 недоступний (не Raspberry Pi OS?) — CSI-камери працювати не будуть"
 fi
 
-step "2/6 Віртуальне середовище Python + pymavlink"
+step "2/6 Віртуальне середовище Python + pymavlink + onnxruntime"
 # --system-site-packages: OpenCV/numpy беруться з apt (з апаратним декодером), pymavlink — з pip
 python3 -m venv --system-site-packages "$DIR/.venv"
 "$DIR/.venv/bin/pip" install --upgrade pip
 "$DIR/.venv/bin/pip" install --upgrade pymavlink
+# нейромережа перешкод; збірки є тільки для 64-бітної системи (aarch64)
+if ! "$DIR/.venv/bin/pip" install --upgrade onnxruntime; then
+  echo "onnxruntime не встановився ($(uname -m)) — виявлення перешкод не працюватиме."
+  echo "Потрібна 64-бітна Raspberry Pi OS (uname -m має показати aarch64)."
+fi
 
 step "3/6 Права доступу до UART (група dialout)"
 sudo usermod -aG dialout,video "$RUN_USER"
@@ -50,6 +55,11 @@ try:
     print("RTSP-сервер: є")
 except Exception:
     print("RTSP-сервер: немає (стрім не працюватиме)")
+try:
+    import onnxruntime
+    print(f"onnxruntime {onnxruntime.__version__}: є (перешкоди доступні)")
+except ImportError:
+    print("onnxruntime: немає (перешкоди недоступні)")
 try:
     import picamera2  # noqa: F401
     print("picamera2: є (CSI-камери доступні)")

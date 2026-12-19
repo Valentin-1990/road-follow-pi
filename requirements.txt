@@ -1,6 +1,7 @@
 numpy
 pyyaml
 pymavlink
+onnxruntime   # перешкоди (нейромережа), тільки 64-бітна система
 # На Raspberry Pi краще ставити OpenCV з apt (python3-opencv, з GStreamer).
 # Якщо через pip — розкоментуйте:
 # opencv-python-headless
