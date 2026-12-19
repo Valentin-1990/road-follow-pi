@@ -1,0 +1,797 @@
+diff --git a/Tools/ardupilotwaf/ardupilotwaf.py b/Tools/ardupilotwaf/ardupilotwaf.py
+index 3cc2cdf..84d9b25 100644
+--- a/Tools/ardupilotwaf/ardupilotwaf.py
++++ b/Tools/ardupilotwaf/ardupilotwaf.py
+@@ -20,6 +20,7 @@ SOURCE_EXTS = [
+ COMMON_VEHICLE_DEPENDENT_CAN_LIBRARIES = [
+     'AP_CANManager',
+     'AP_KDECAN',
++    'AP_VESC',
+     'AP_PiccoloCAN',
+     'AP_PiccoloCAN/piccolo_protocol',
+ ]
+diff --git a/libraries/AP_Arming/AP_Arming.cpp b/libraries/AP_Arming/AP_Arming.cpp
+index a31ba97..973cdd7 100644
+--- a/libraries/AP_Arming/AP_Arming.cpp
++++ b/libraries/AP_Arming/AP_Arming.cpp
+@@ -58,6 +58,7 @@
+ #include <AP_Vehicle/AP_Vehicle_Type.h>
+ #include <AP_Scheduler/AP_Scheduler.h>
+ #include <AP_KDECAN/AP_KDECAN.h>
++#include <AP_VESC/AP_VESC.h>
+ #include <AP_Vehicle/AP_Vehicle.h>
+ #include <AP_ICEngine/AP_ICEngine.h>
+ 
+@@ -1303,6 +1304,13 @@ bool AP_Arming::can_checks(bool report)
+     if (check_enabled(Check::SYSTEM)) {
+         char fail_msg[100] = {};
+         (void)fail_msg; // might be left unused
++#if AP_VESC_ENABLED
++        // VESC is a CANSensor driver, not counted in get_num_drivers()
++        if (AP::vesc() != nullptr && !AP::vesc()->pre_arm_check(fail_msg, ARRAY_SIZE(fail_msg))) {
++            check_failed(Check::SYSTEM, report, "%s", fail_msg);
++            return false;
++        }
++#endif
+         uint8_t num_drivers = AP::can().get_num_drivers();
+ 
+         for (uint8_t i = 0; i < num_drivers; i++) {
+@@ -1351,6 +1359,7 @@ bool AP_Arming::can_checks(bool report)
+                 case AP_CAN::Protocol::Scripting:
+                 case AP_CAN::Protocol::Scripting2:
+                 case AP_CAN::Protocol::KDECAN:
++                case AP_CAN::Protocol::VESC:
+ 
+                     break;
+             }
+diff --git a/libraries/AP_CANManager/AP_CAN.h b/libraries/AP_CANManager/AP_CAN.h
+index 9f603b5..777df6c 100644
+--- a/libraries/AP_CANManager/AP_CAN.h
++++ b/libraries/AP_CANManager/AP_CAN.h
+@@ -29,5 +29,6 @@ public:
+         Scripting2 = 12,
+         TOFSenseP = 13,
+         RadarCAN = 14,  // used by NanoRadar and Hexsoon
++        VESC = 15,      // VESC / Flipsky ESCs, native VESC CAN protocol (road-follow-pi fork)
+     };
+ };
+diff --git a/libraries/AP_CANManager/AP_CANManager_CANDriver_Params.cpp b/libraries/AP_CANManager/AP_CANManager_CANDriver_Params.cpp
+index e2f5047..0295296 100644
+--- a/libraries/AP_CANManager/AP_CANManager_CANDriver_Params.cpp
++++ b/libraries/AP_CANManager/AP_CANManager_CANDriver_Params.cpp
+@@ -28,7 +28,7 @@ const AP_Param::GroupInfo AP_CANManager::CANDriver_Params::var_info[] = {
+     // @DisplayName: Enable use of specific protocol over virtual driver
+     // @Description: Enabling this option starts selected protocol that will use this virtual driver
+     // @SortValues: AlphabeticalZeroAtTop
+-    // @Values: 0:Disabled,1:DroneCAN,4:PiccoloCAN,6:EFI_NWPMU,7:USD1,8:KDECAN,10:Scripting,11:Benewake,12:Scripting2,13:TOFSenseP,14:RadarCAN (NanoRadar/Hexsoon)
++    // @Values: 0:Disabled,1:DroneCAN,4:PiccoloCAN,6:EFI_NWPMU,7:USD1,8:KDECAN,10:Scripting,11:Benewake,12:Scripting2,13:TOFSenseP,14:RadarCAN (NanoRadar/Hexsoon),15:VESC
+     // @User: Advanced
+     // @RebootRequired: True
+     AP_GROUPINFO("PROTOCOL", 1, AP_CANManager::CANDriver_Params, _driver_type, float(AP_CAN::Protocol::DroneCAN)),
+diff --git a/libraries/AP_VESC/AP_VESC.cpp b/libraries/AP_VESC/AP_VESC.cpp
+new file mode 100644
+index 0000000..90f83a0
+--- /dev/null
++++ b/libraries/AP_VESC/AP_VESC.cpp
+@@ -0,0 +1,469 @@
++/*
++   This program is free software: you can redistribute it and/or modify
++   it under the terms of the GNU General Public License as published by
++   the Free Software Foundation, either version 3 of the License, or
++   (at your option) any later version.
++
++   This program is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++   GNU General Public License for more details.
++
++   You should have received a copy of the GNU General Public License
++   along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include "AP_VESC.h"
++
++#if AP_VESC_ENABLED
++
++#include <AP_HAL/utility/sparse-endian.h>
++#include <SRV_Channel/SRV_Channel.h>
++#include <GCS_MAVLink/GCS.h>
++#include <AP_Math/AP_Math.h>
++
++extern const AP_HAL::HAL& hal;
++
++// how long to keep sending zero commands after disarm, then stay silent
++// (the VESC stops the motor itself after its own timeout)
++#define VESC_DISARM_ZERO_MS 500
++// main loop stopped calling update(): treat as zero command
++#define VESC_OUTPUT_STALE_MS 200
++// period of re-sending battery cut / input current limits
++#define VESC_CONF_PERIOD_MS 1000
++// ESC considered alive if a STATUS frame came within this time
++#define VESC_STATUS_TIMEOUT_MS 1000
++
++const AP_Param::GroupInfo AP_VESC::var_info[] = {
++
++    // @Param: ID1
++    // @DisplayName: VESC 1 controller ID
++    // @Description: CAN controller ID of the first VESC (VESC Tool: App Settings - General - Controller ID). 0 disables this slot.
++    // @Range: 0 254
++    // @User: Standard
++    AP_GROUPINFO("ID1", 1, AP_VESC, _id[0], 0),
++
++    // @Param: OUT1
++    // @DisplayName: VESC 1 servo output
++    // @Description: SERVOn output whose value drives VESC 1 (e.g. 3 for SERVO3 = Throttle, or the ThrottleLeft output on a skid-steer rover). 0 disables this slot.
++    // @Range: 0 32
++    // @User: Standard
++    AP_GROUPINFO("OUT1", 2, AP_VESC, _out[0], 0),
++
++    // @Param: ID2
++    // @CopyFieldsFrom: VESC_ID1
++    // @DisplayName: VESC 2 controller ID
++    AP_GROUPINFO("ID2", 3, AP_VESC, _id[1], 0),
++
++    // @Param: OUT2
++    // @CopyFieldsFrom: VESC_OUT1
++    // @DisplayName: VESC 2 servo output
++    AP_GROUPINFO("OUT2", 4, AP_VESC, _out[1], 0),
++
++    // @Param: ID3
++    // @CopyFieldsFrom: VESC_ID1
++    // @DisplayName: VESC 3 controller ID
++    AP_GROUPINFO("ID3", 5, AP_VESC, _id[2], 0),
++
++    // @Param: OUT3
++    // @CopyFieldsFrom: VESC_OUT1
++    // @DisplayName: VESC 3 servo output
++    AP_GROUPINFO("OUT3", 6, AP_VESC, _out[2], 0),
++
++    // @Param: ID4
++    // @CopyFieldsFrom: VESC_ID1
++    // @DisplayName: VESC 4 controller ID
++    AP_GROUPINFO("ID4", 7, AP_VESC, _id[3], 0),
++
++    // @Param: OUT4
++    // @CopyFieldsFrom: VESC_OUT1
++    // @DisplayName: VESC 4 servo output
++    AP_GROUPINFO("OUT4", 8, AP_VESC, _out[3], 0),
++
++    // @Param: MODE
++    // @DisplayName: VESC control mode
++    // @Description: What the servo output (-1..1) commands. Duty: like a PWM ESC (speed ~ voltage). Current: motor current (torque). RPM: speed control by the VESC (needs tuned speed PID in VESC Tool).
++    // @Values: 0:Duty,1:Current,2:RPM
++    // @User: Standard
++    AP_GROUPINFO("MODE", 9, AP_VESC, _mode, uint8_t(Mode::DUTY)),
++
++    // @Param: DUTY_MAX
++    // @DisplayName: VESC duty at full output
++    // @Range: 0.05 0.95
++    // @User: Standard
++    AP_GROUPINFO("DUTY_MAX", 10, AP_VESC, _duty_max, 0.95f),
++
++    // @Param: CUR_MAX
++    // @DisplayName: VESC motor current at full output
++    // @Units: A
++    // @Range: 1 300
++    // @User: Standard
++    AP_GROUPINFO("CUR_MAX", 11, AP_VESC, _cur_max, 40.0f),
++
++    // @Param: ERPM_MAX
++    // @DisplayName: VESC electrical RPM at full output
++    // @Description: Electrical RPM = mechanical RPM * pole pairs.
++    // @Range: 100 200000
++    // @User: Standard
++    AP_GROUPINFO("ERPM_MAX", 12, AP_VESC, _erpm_max, 20000.0f),
++
++    // @Param: BRK_CUR
++    // @DisplayName: VESC brake current at zero output
++    // @Description: Current and RPM modes: brake current applied when the output is zero (armed). 0 = coast.
++    // @Units: A
++    // @Range: 0 100
++    // @User: Standard
++    AP_GROUPINFO("BRK_CUR", 13, AP_VESC, _brake_cur, 0.0f),
++
++    // @Param: POLES
++    // @DisplayName: Motor poles
++    // @Description: Number of motor magnet poles (not pole pairs), for RPM telemetry.
++    // @Range: 2 100
++    // @User: Standard
++    AP_GROUPINFO("POLES", 14, AP_VESC, _poles, 14),
++
++    // @Param: BCUT_S
++    // @DisplayName: Battery cut-off start
++    // @Description: If above 0, sets the VESC battery cut-off start voltage (current limit starts to ramp down here) on all configured VESCs, re-sent every second. 0 = leave the VESC setting unchanged. Lower it (together with BCUT_E) to get home on an empty battery.
++    // @Units: V
++    // @Range: 0 100
++    // @User: Standard
++    AP_GROUPINFO("BCUT_S", 15, AP_VESC, _bcut_start, 0.0f),
++
++    // @Param: BCUT_E
++    // @DisplayName: Battery cut-off end
++    // @Description: If above 0, sets the VESC battery cut-off end voltage (no current below this). Used only together with BCUT_S. Must be lower than BCUT_S.
++    // @Units: V
++    // @Range: 0 100
++    // @User: Standard
++    AP_GROUPINFO("BCUT_E", 16, AP_VESC, _bcut_end, 0.0f),
++
++    // @Param: IIN_MAX
++    // @DisplayName: Battery current max
++    // @Description: If above 0, sets the VESC battery (input) current limits to IIN_MIN..IIN_MAX on all configured VESCs, re-sent every second. 0 = leave unchanged. A lower limit reduces voltage sag on a weak battery.
++    // @Units: A
++    // @Range: 0 300
++    // @User: Standard
++    AP_GROUPINFO("IIN_MAX", 17, AP_VESC, _iin_max, 0.0f),
++
++    // @Param: IIN_MIN
++    // @DisplayName: Battery current min (regen)
++    // @Description: Regenerative battery current limit sent together with IIN_MAX (negative).
++    // @Units: A
++    // @Range: -300 0
++    // @User: Standard
++    AP_GROUPINFO("IIN_MIN", 18, AP_VESC, _iin_min, -10.0f),
++
++    // @Param: OPTIONS
++    // @DisplayName: VESC options
++    // @Description: Bit 0: arming requires STATUS frames from every configured VESC (enable CAN status messages in VESC Tool). Bit 1: store battery cut/current limits permanently in the VESC (otherwise they last until the VESC reboots; ArduPilot re-sends them anyway).
++    // @Bitmask: 0:Arming needs VESC status,1:Store limits in VESC flash
++    // @User: Standard
++    AP_GROUPINFO("OPTIONS", 19, AP_VESC, _options, 1),
++
++    // @Param: RATE
++    // @DisplayName: VESC command rate
++    // @Units: Hz
++    // @Range: 10 200
++    // @User: Advanced
++    AP_GROUPINFO("RATE", 20, AP_VESC, _rate_hz, 50),
++
++    AP_GROUPEND
++};
++
++AP_VESC *AP_VESC::_singleton;
++
++AP_VESC::AP_VESC()
++{
++    AP_Param::setup_object_defaults(this, var_info);
++#if CONFIG_HAL_BOARD == HAL_BOARD_SITL
++    if (_singleton != nullptr) {
++        AP_HAL::panic("AP_VESC must be singleton");
++    }
++#endif
++    _singleton = this;
++}
++
++void AP_VESC::init()
++{
++    if (_driver != nullptr) {
++        return;
++    }
++    for (uint8_t i = 0; i < HAL_NUM_CAN_IFACES; i++) {
++        if (CANSensor::get_driver_type(i) == AP_CAN::Protocol::VESC) {
++            _driver = NEW_NOTHROW AP_VESC_Driver(*this);
++            return;
++        }
++    }
++}
++
++void AP_VESC::update()
++{
++    if (_driver == nullptr) {
++        return;
++    }
++    float cmd[AP_VESC_MAX_ESC] {};
++    for (uint8_t i = 0; i < AP_VESC_MAX_ESC; i++) {
++        if (!configured(i)) {
++            continue;
++        }
++        SRV_Channel *c = SRV_Channels::srv_channel(_out[i] - 1);
++        if (c == nullptr || c->get_function() <= SRV_Channel::Function::k_none) {
++            continue;
++        }
++        // like a PWM ESC would see it: trim = 0, max = +1, min = -1 (SERVOn_REVERSED is already in the PWM)
++        const float pwm = c->get_output_pwm();
++        const float trim = c->get_trim();
++        float v = 0;
++        if (pwm > trim && c->get_output_max() > trim) {
++            v = (pwm - trim) / float(c->get_output_max() - trim);
++        } else if (pwm < trim && trim > c->get_output_min()) {
++            v = (pwm - trim) / float(trim - c->get_output_min());
++        }
++        cmd[i] = constrain_float(v, -1.0f, 1.0f);
++    }
++    WITH_SEMAPHORE(_output.sem);
++    memcpy(_output.cmd, cmd, sizeof(cmd));
++    _output.armed = hal.util->get_soft_armed();
++    _output.update_ms = AP_HAL::millis();
++}
++
++bool AP_VESC::pre_arm_check(char *fail_msg, uint8_t fail_msg_len) const
++{
++    bool any = false;
++    for (uint8_t i = 0; i < AP_VESC_MAX_ESC; i++) {
++        any |= configured(i);
++    }
++    if (!any) {
++        return true;
++    }
++    if (_driver == nullptr) {
++        hal.util->snprintf(fail_msg, fail_msg_len, "VESC_IDn set but no CAN_Dx_PROTOCOL=%u", unsigned(AP_CAN::Protocol::VESC));
++        return false;
++    }
++    if (_bcut_start > 0 && _bcut_end >= _bcut_start) {
++        hal.util->snprintf(fail_msg, fail_msg_len, "VESC_BCUT_E must be below VESC_BCUT_S");
++        return false;
++    }
++    if (!option_set(Option::ARMING_NEEDS_STATUS)) {
++        return true;
++    }
++    const uint32_t now = AP_HAL::millis();
++    for (uint8_t i = 0; i < AP_VESC_MAX_ESC; i++) {
++        if (!configured(i)) {
++            continue;
++        }
++        const uint32_t t = _driver->last_status_ms(i);
++        if (t == 0 || now - t > VESC_STATUS_TIMEOUT_MS) {
++            hal.util->snprintf(fail_msg, fail_msg_len, "VESC id %d: no CAN status", int(_id[i].get()));
++            return false;
++        }
++    }
++    return true;
++}
++
++AP_VESC_Driver::AP_VESC_Driver(AP_VESC &frontend) :
++    CANSensor("VESC"),
++    _fe(frontend)
++{
++    register_driver(AP_CAN::Protocol::VESC);
++    hal.scheduler->thread_create(FUNCTOR_BIND_MEMBER(&AP_VESC_Driver::loop, void), "vesc", 2048, AP_HAL::Scheduler::PRIORITY_CAN, 0);
++}
++
++int8_t AP_VESC_Driver::slot_for_id(uint8_t vesc_id) const
++{
++    for (uint8_t i = 0; i < AP_VESC_MAX_ESC; i++) {
++        if (_fe.configured(i) && uint8_t(_fe._id[i].get()) == vesc_id) {
++            return i;
++        }
++    }
++    return -1;
++}
++
++static int32_t be32(const uint8_t *p)
++{
++    return int32_t(uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | uint32_t(p[3]));
++}
++
++static int16_t be16(const uint8_t *p)
++{
++    return int16_t(uint16_t(p[0]) << 8 | uint16_t(p[1]));
++}
++
++void AP_VESC_Driver::handle_frame(AP_HAL::CANFrame &frame)
++{
++    if (!frame.isExtended()) {
++        return;
++    }
++    const uint32_t id = frame.id & AP_HAL::CANFrame::MaskExtID;
++    const uint8_t packet = (id >> 8) & 0xFF;
++    const uint8_t vesc_id = id & 0xFF;
++    if ((id >> 16) != 0) {
++        return;     // not a VESC frame
++    }
++    const int8_t slot = slot_for_id(vesc_id);
++    if (slot < 0) {
++        return;
++    }
++    Status &s = _status[slot];
++    const uint8_t esc_index = uint8_t(_fe._out[slot].get() - 1);
++
++    switch (packet) {
++    case STATUS: {
++        if (frame.dlc < 8) {
++            return;
++        }
++        s.last_ms = AP_HAL::millis();
++        if (!s.announced) {
++            s.announced = true;
++            GCS_SEND_TEXT(MAV_SEVERITY_INFO, "VESC: id %u found -> SERVO%u", unsigned(vesc_id), unsigned(esc_index + 1));
++        }
++#if HAL_WITH_ESC_TELEM
++        const float erpm = float(be32(&frame.data[0]));
++        const float pole_pairs = MAX(1, _fe._poles.get() / 2);
++        update_rpm(esc_index, erpm / pole_pairs);
++#endif
++        break;
++    }
++    case STATUS_2:
++        if (frame.dlc >= 4) {
++            s.ah_used = float(be32(&frame.data[0])) * 1e-4f;
++        }
++        break;
++    case STATUS_4:
++        if (frame.dlc >= 6) {
++            s.temp_fet = float(be16(&frame.data[0])) * 0.1f;
++            s.temp_motor = float(be16(&frame.data[2])) * 0.1f;
++            s.current_in = float(be16(&frame.data[4])) * 0.1f;
++        }
++        break;
++    case STATUS_5: {
++        if (frame.dlc >= 6) {
++            s.voltage = float(be16(&frame.data[4])) * 0.1f;
++#if HAL_WITH_ESC_TELEM
++            // STATUS_5 closes the usual 1,(2),4,5 cycle: publish everything
++            const TelemetryData t {
++                .temperature_cdeg = int16_t(s.temp_fet * 100),
++                .voltage = s.voltage,
++                .current = s.current_in,
++                .consumption_mah = s.ah_used * 1000.0f,
++                .motor_temp_cdeg = int16_t(s.temp_motor * 100),
++            };
++            update_telem_data(esc_index, t,
++                              AP_ESC_Telem_Backend::TelemetryType::TEMPERATURE |
++                              AP_ESC_Telem_Backend::TelemetryType::MOTOR_TEMPERATURE |
++                              AP_ESC_Telem_Backend::TelemetryType::VOLTAGE |
++                              AP_ESC_Telem_Backend::TelemetryType::CURRENT |
++                              (is_zero(s.ah_used) ? 0 : AP_ESC_Telem_Backend::TelemetryType::CONSUMPTION));
++#endif
++        }
++        break;
++    }
++    default:
++        break;
++    }
++}
++
++bool AP_VESC_Driver::send(uint8_t packet, uint8_t vesc_id, const uint8_t *data, uint8_t len)
++{
++    AP_HAL::CANFrame frame((uint32_t(packet) << 8 | vesc_id) | AP_HAL::CANFrame::FlagEFF, data, len, false);
++    return write_frame(frame, 1000);
++}
++
++bool AP_VESC_Driver::send_int32(uint8_t packet, uint8_t vesc_id, int32_t v)
++{
++    const uint32_t b = htobe32(uint32_t(v));
++    return send(packet, vesc_id, (const uint8_t *)&b, 4);
++}
++
++bool AP_VESC_Driver::send_two_int32(uint8_t packet, uint8_t vesc_id, int32_t a, int32_t b)
++{
++    uint32_t buf[2] { htobe32(uint32_t(a)), htobe32(uint32_t(b)) };
++    return send(packet, vesc_id, (const uint8_t *)buf, 8);
++}
++
++void AP_VESC_Driver::loop()
++{
++    uint32_t last_armed_ms = 0;
++    uint32_t last_conf_ms = 0;
++
++    while (true) {
++        const uint16_t rate = constrain_int16(_fe._rate_hz.get(), 10, 200);
++        hal.scheduler->delay_microseconds(1000000U / rate);
++
++        float cmd[AP_VESC_MAX_ESC];
++        bool armed;
++        uint32_t update_ms;
++        {
++            WITH_SEMAPHORE(_fe._output.sem);
++            memcpy(cmd, _fe._output.cmd, sizeof(cmd));
++            armed = _fe._output.armed;
++            update_ms = _fe._output.update_ms;
++        }
++        const uint32_t now = AP_HAL::millis();
++        if (update_ms == 0 || now - update_ms > VESC_OUTPUT_STALE_MS) {
++            memset(cmd, 0, sizeof(cmd));
++        }
++        if (armed) {
++            last_armed_ms = now;
++        }
++        const bool send_cmd = armed || (last_armed_ms != 0 && now - last_armed_ms < VESC_DISARM_ZERO_MS);
++        if (!armed) {
++            memset(cmd, 0, sizeof(cmd));
++        }
++
++        for (uint8_t i = 0; i < AP_VESC_MAX_ESC; i++) {
++            if (!_fe.configured(i) || !send_cmd) {
++                continue;
++            }
++            const uint8_t id = uint8_t(_fe._id[i].get());
++            const float c = cmd[i];
++            const bool zero = fabsf(c) < 0.01f;
++            switch (AP_VESC::Mode(_fe._mode.get())) {
++            case AP_VESC::Mode::DUTY:
++            default:
++                send_int32(SET_DUTY, id, int32_t(c * constrain_float(_fe._duty_max, 0.0f, 0.95f) * 1e5f));
++                break;
++            case AP_VESC::Mode::CURRENT:
++            case AP_VESC::Mode::RPM:
++                if (zero && _fe._brake_cur > 0 && armed) {
++                    send_int32(SET_CURRENT_BRAKE, id, int32_t(_fe._brake_cur * 1e3f));
++                } else if (zero || AP_VESC::Mode(_fe._mode.get()) == AP_VESC::Mode::CURRENT) {
++                    send_int32(SET_CURRENT, id, int32_t(c * _fe._cur_max * 1e3f));
++                } else {
++                    send_int32(SET_RPM, id, int32_t(c * _fe._erpm_max));
++                }
++                break;
++            }
++        }
++
++        // battery cut-off and input current limits, re-sent so they survive a VESC reboot
++        if (now - last_conf_ms >= VESC_CONF_PERIOD_MS) {
++            last_conf_ms = now;
++            const bool store = _fe.option_set(AP_VESC::Option::STORE_LIMITS);
++            for (uint8_t i = 0; i < AP_VESC_MAX_ESC; i++) {
++                if (!_fe.configured(i)) {
++                    continue;
++                }
++                const uint8_t id = uint8_t(_fe._id[i].get());
++                if (_fe._bcut_start > 0 && _fe._bcut_end > 0 && _fe._bcut_end < _fe._bcut_start) {
++                    send_two_int32(store ? CONF_STORE_BATTERY_CUT : CONF_BATTERY_CUT, id,
++                                   int32_t(_fe._bcut_start * 1e3f), int32_t(_fe._bcut_end * 1e3f));
++                }
++                if (_fe._iin_max > 0) {
++                    send_two_int32(store ? CONF_STORE_CURRENT_LIMITS_IN : CONF_CURRENT_LIMITS_IN, id,
++                                   int32_t(MIN(_fe._iin_min.get(), 0.0f) * 1e3f), int32_t(_fe._iin_max * 1e3f));
++                }
++            }
++        }
++    }
++}
++
++namespace AP {
++AP_VESC *vesc()
++{
++    return AP_VESC::get_singleton();
++}
++};
++
++#endif // AP_VESC_ENABLED
+diff --git a/libraries/AP_VESC/AP_VESC.h b/libraries/AP_VESC/AP_VESC.h
+new file mode 100644
+index 0000000..7795c7a
+--- /dev/null
++++ b/libraries/AP_VESC/AP_VESC.h
+@@ -0,0 +1,157 @@
++/*
++   This program is free software: you can redistribute it and/or modify
++   it under the terms of the GNU General Public License as published by
++   the Free Software Foundation, either version 3 of the License, or
++   (at your option) any later version.
++
++   This program is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++   GNU General Public License for more details.
++
++   You should have received a copy of the GNU General Public License
++   along with this program.  If not, see <http://www.gnu.org/licenses/>.
++ */
++/*
++  VESC (Flipsky etc.) ESCs over CAN using the native VESC CAN protocol
++  (CAN mode "VESC" in VESC Tool).
++
++  - motor commands: duty / current / RPM from SERVOn outputs
++  - telemetry: CAN STATUS 1, 2, 4, 5 -> ESC telemetry (rpm, current, voltage, temps, mAh)
++  - battery cut-off voltages and input current limits can be changed from
++    ArduPilot parameters (CAN_PACKET_CONF_BATTERY_CUT / CONF_CURRENT_LIMITS_IN),
++    e.g. remotely over MAVLink when the battery is low far from home.
++
++  The bus is also usable for VESC Tool through MAVLink CAN forwarding
++  (MAV_CMD_CAN_FORWARD / CAN_FRAME) - see road-follow-pi/vesc_bridge.
++ */
++#pragma once
++
++#include "AP_VESC_config.h"
++
++#if AP_VESC_ENABLED
++
++#include <AP_HAL/AP_HAL.h>
++#include <AP_CANManager/AP_CANSensor.h>
++#include <AP_Param/AP_Param.h>
++#include <AP_ESC_Telem/AP_ESC_Telem_Backend.h>
++
++#define AP_VESC_MAX_ESC 4
++
++class AP_VESC;
++
++class AP_VESC_Driver : public CANSensor
++#if HAL_WITH_ESC_TELEM
++, public AP_ESC_Telem_Backend
++#endif
++{
++public:
++    AP_VESC_Driver(AP_VESC &frontend);
++
++    // VESC CAN packet ids (datatypes.h in the VESC firmware)
++    enum Packet : uint8_t {
++        SET_DUTY = 0,
++        SET_CURRENT = 1,
++        SET_CURRENT_BRAKE = 2,
++        SET_RPM = 3,
++        STATUS = 9,
++        STATUS_2 = 14,
++        STATUS_4 = 16,
++        CONF_CURRENT_LIMITS_IN = 23,
++        CONF_STORE_CURRENT_LIMITS_IN = 24,
++        STATUS_5 = 27,
++        CONF_BATTERY_CUT = 29,
++        CONF_STORE_BATTERY_CUT = 30,
++    };
++
++    // time of the last STATUS frame from ESC slot i (0 = never)
++    uint32_t last_status_ms(uint8_t i) const { return i < AP_VESC_MAX_ESC ? _status[i].last_ms : 0; }
++
++private:
++    void handle_frame(AP_HAL::CANFrame &frame) override;
++    bool send(uint8_t packet, uint8_t vesc_id, const uint8_t *data, uint8_t len);
++    bool send_int32(uint8_t packet, uint8_t vesc_id, int32_t v);
++    bool send_two_int32(uint8_t packet, uint8_t vesc_id, int32_t a, int32_t b);
++    void loop();
++    int8_t slot_for_id(uint8_t vesc_id) const;
++
++    AP_VESC &_fe;
++
++    struct Status {
++        uint32_t last_ms;
++        bool announced;
++        float voltage;
++        float current_in;
++        float temp_fet;
++        float temp_motor;
++        float ah_used;
++    } _status[AP_VESC_MAX_ESC];
++};
++
++class AP_VESC {
++public:
++    AP_VESC();
++
++    CLASS_NO_COPY(AP_VESC);
++
++    static const struct AP_Param::GroupInfo var_info[];
++
++    void init();
++
++    // called from SRV_Channels::push() after outputs are calculated
++    void update();
++
++    bool pre_arm_check(char *fail_msg, uint8_t fail_msg_len) const;
++
++    static AP_VESC *get_singleton() { return _singleton; }
++
++    enum class Mode : uint8_t {
++        DUTY = 0,
++        CURRENT = 1,
++        RPM = 2,
++    };
++
++    enum class Option : uint16_t {
++        ARMING_NEEDS_STATUS = (1U << 0),
++        STORE_LIMITS = (1U << 1),
++    };
++    bool option_set(Option o) const { return (uint16_t(_options.get()) & uint16_t(o)) != 0; }
++
++private:
++    friend class AP_VESC_Driver;
++
++    static AP_VESC *_singleton;
++
++    AP_Int8 _id[AP_VESC_MAX_ESC];
++    AP_Int8 _out[AP_VESC_MAX_ESC];
++    AP_Int8 _mode;
++    AP_Float _duty_max;
++    AP_Float _cur_max;
++    AP_Float _erpm_max;
++    AP_Float _brake_cur;
++    AP_Int8 _poles;
++    AP_Float _bcut_start;
++    AP_Float _bcut_end;
++    AP_Float _iin_max;
++    AP_Float _iin_min;
++    AP_Int16 _options;
++    AP_Int16 _rate_hz;
++
++    // outputs captured in update(), sent by the driver thread
++    struct {
++        HAL_Semaphore sem;
++        float cmd[AP_VESC_MAX_ESC];     // -1..1
++        bool armed;
++        uint32_t update_ms;
++    } _output;
++
++    bool configured(uint8_t i) const { return _id[i] > 0 && _out[i] > 0; }
++
++    AP_VESC_Driver *_driver;
++};
++
++namespace AP {
++    AP_VESC *vesc();
++};
++
++#endif // AP_VESC_ENABLED
+diff --git a/libraries/AP_VESC/AP_VESC_config.h b/libraries/AP_VESC/AP_VESC_config.h
+new file mode 100644
+index 0000000..bd522d7
+--- /dev/null
++++ b/libraries/AP_VESC/AP_VESC_config.h
+@@ -0,0 +1,7 @@
++#pragma once
++
++#include <AP_HAL/AP_HAL_Boards.h>
++
++#ifndef AP_VESC_ENABLED
++#define AP_VESC_ENABLED (HAL_MAX_CAN_PROTOCOL_DRIVERS > 0)
++#endif
+diff --git a/libraries/AP_Vehicle/AP_Vehicle.cpp b/libraries/AP_Vehicle/AP_Vehicle.cpp
+index 85f67f0..441a508 100644
+--- a/libraries/AP_Vehicle/AP_Vehicle.cpp
++++ b/libraries/AP_Vehicle/AP_Vehicle.cpp
+@@ -140,6 +140,12 @@ const AP_Param::GroupInfo AP_Vehicle::var_info[] = {
+     AP_SUBGROUPPTR(dds_client, "DDS", 18, AP_Vehicle, AP_DDS_Client),
+ #endif
+ 
++#if AP_VESC_ENABLED
++    // @Group: VESC_
++    // @Path: ../AP_VESC/AP_VESC.cpp
++    AP_SUBGROUPINFO(vesc, "VESC_", 55, AP_Vehicle, AP_VESC),
++#endif
++
+ #if AP_KDECAN_ENABLED
+     // @Group: KDE_
+     // @Path: ../AP_KDECAN/AP_KDECAN.cpp
+@@ -503,6 +509,10 @@ void AP_Vehicle::setup()
+     kdecan.init();
+ #endif
+ 
++#if AP_VESC_ENABLED
++    vesc.init();
++#endif
++
+ #if AP_AIS_ENABLED
+     ais.init();
+ #endif
+diff --git a/libraries/AP_Vehicle/AP_Vehicle.h b/libraries/AP_Vehicle/AP_Vehicle.h
+index ce0a6b3..ffacef9 100644
+--- a/libraries/AP_Vehicle/AP_Vehicle.h
++++ b/libraries/AP_Vehicle/AP_Vehicle.h
+@@ -69,6 +69,7 @@
+ #include <AP_CheckFirmware/AP_CheckFirmware.h>
+ #include <Filter/LowPassFilter.h>
+ #include <AP_KDECAN/AP_KDECAN.h>
++#include <AP_VESC/AP_VESC.h>
+ #include <Filter/AP_Filter.h>
+ #include <AP_Stats/AP_Stats.h>              // statistics library
+ #include <AP_DDS/AP_DDS_config.h>
+@@ -478,6 +479,10 @@ protected:
+     AP_KDECAN kdecan;
+ #endif
+ 
++#if AP_VESC_ENABLED
++    AP_VESC vesc;
++#endif
++
+ #if AP_FENCE_ENABLED
+     AC_Fence fence;
+     struct {
+diff --git a/libraries/SRV_Channel/SRV_Channels.cpp b/libraries/SRV_Channel/SRV_Channels.cpp
+index 5bdb8ec..f31fb45 100644
+--- a/libraries/SRV_Channel/SRV_Channels.cpp
++++ b/libraries/SRV_Channel/SRV_Channels.cpp
+@@ -25,6 +25,7 @@
+ #include "SRV_Channel.h"
+ #include <AP_Logger/AP_Logger.h>
+ #include <AP_KDECAN/AP_KDECAN.h>
++#include <AP_VESC/AP_VESC.h>
+ 
+ #if HAL_MAX_CAN_PROTOCOL_DRIVERS
+   #include <AP_CANManager/AP_CANManager.h>
+@@ -517,6 +518,12 @@ void SRV_Channels::push()
+     }
+ #endif
+ 
++#if AP_VESC_ENABLED
++    if (AP::vesc() != nullptr) {
++        AP::vesc()->update();
++    }
++#endif
++
+ #if HAL_ENABLE_DRONECAN_DRIVERS
+     // push outputs to CAN
+     uint8_t can_num_drivers = AP::can().get_num_drivers();

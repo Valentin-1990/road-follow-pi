@@ -129,6 +129,11 @@ h3{margin:0 0 8px;font-size:13px;color:var(--dim);font-weight:600;text-transform
       <div class="help">Виберіть помітний об'єкт (дерево, кущ, вхід у тунель) — Pi поїде прямо до нього і зупиниться поруч.
         Їде тільки коли автопілот увімкнено (перемикач або «▶ Їхати»). Повторний клік — нова ціль на ходу.</div>
     </div>
+    <div class="panel" id="vescPanel" style="display:none">
+      <h3>VESC Tool через MAVLink</h3>
+      <div class="tbar"><span id="vescState" class="chip">—</span><span id="vescInfo" class="help" style="margin:0"></span></div>
+      <div class="help">У VESC Tool: Connection → TCP, адреса <b id="vescAddr"></b>. Далі «Scan CAN» показує всі VESC на шині.</div>
+    </div>
     <div class="panel" id="obsPanel" style="display:none">
       <h3>Перешкоди</h3>
       <div class="tbar"><span id="obsState" class="chip">—</span><span id="obsInfo" class="help" style="margin:0"></span></div>
@@ -270,6 +275,11 @@ async function poll(){
   os.textContent={CLEAR:'шлях вільний',AVOID:'об\'їзд',BLOCK:'СТОП: перешкода',NO_DATA:'немає даних моделі'}[ob.state]||ob.state;
   os.className='chip '+({CLEAR:'ok',AVOID:'warn',BLOCK:'bad',NO_DATA:'bad'}[ob.state]||'');
   $('obsInfo').textContent=ob.error?('⚠ '+ob.error):[ob.reason,`модель ${ob.infer_ms} мс, реакція ≈${ob.react_s} с`,`стоп ${ob.stop_dist_m} м, об'їзд ${ob.warn_dist_m} м`,ob.items&&ob.items.length?ob.items.join(', '):'нічого не видно'].filter(Boolean).join(' · ')}
+ const vb=s.vesc;$('vescPanel').style.display=vb?'':'none';
+ if(vb){$('vescAddr').textContent=`${location.hostname}:${vb.port}`;
+  const vs=$('vescState');vs.textContent=vb.client?'VESC Tool підключено':'чекає VESC Tool';vs.className='chip '+(vb.client?'ok':'');
+  $('vescInfo').textContent=[vb.found&&vb.found.length?`VESC на CAN: ${vb.found.join(', ')}`:'',
+   `кадрів → ${vb.tx_frames} / ← ${vb.rx_frames}`,vb.crc_err?`⚠ втрачених відповідей ${vb.crc_err}`:''].filter(Boolean).join(' · ')}
  const st=s.stream;$('streamPanel').style.display=st.enabled?'':'none';
  if(st.enabled){$('rtspUrl').textContent=`rtsp://${location.hostname}:${st.port}/${st.path}`;
   $('rtspInfo').textContent=st.error?('⚠ '+st.error):(st.active?`глядачів: ${st.clients}`:'ніхто не дивиться')}

@@ -43,6 +43,7 @@ class MavLink:
         self._boot = time.monotonic()
         self._stop = threading.Event()
         self._streams_requested = False
+        self.can_handler = None      # VescBridge.handle_mavlink (CAN_FRAME від польотника)
         threading.Thread(target=self._rx, daemon=True, name="mav-rx").start()
         threading.Thread(target=self._hb, daemon=True, name="mav-hb").start()
 
@@ -72,8 +73,15 @@ class MavLink:
 
     def _rx(self):
         while not self._stop.is_set():
-            msg = self.conn.recv_match(type=["HEARTBEAT", "RC_CHANNELS"], blocking=True, timeout=1)
+            msg = self.conn.recv_match(type=["HEARTBEAT", "RC_CHANNELS", "CAN_FRAME"], blocking=True, timeout=1)
             if msg is None:
+                continue
+            if msg.get_type() == "CAN_FRAME":
+                if self.can_handler is not None:
+                    try:
+                        self.can_handler(msg)
+                    except Exception:
+                        log.exception("CAN_FRAME")
                 continue
             if msg.get_type() == "RC_CHANNELS":
                 if self.target_sys is not None and msg.get_srcSystem() != self.target_sys:

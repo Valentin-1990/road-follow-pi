@@ -9,3 +9,4 @@ config.local.yaml
 runs_obstacles/
 runs/
 dataset/
+ardupilot_vesc/ardupilot/

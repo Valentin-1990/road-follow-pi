@@ -176,6 +176,17 @@ API для скриптів: `GET /api/status`, `GET /api/schema`, `POST /api/se
 зменшіть **Розмір входу** до 256 і **Частоту моделі**, і їдьте повільніше. Модель встигає
 реагувати тільки на перешкоди, які ровер не проїде за 2–3 її кадри.
 
+## VESC по CAN і VESC Tool через MAVLink
+
+Папка [`ardupilot_vesc/`](ardupilot_vesc/README.md) містить прошивку ArduRover 4.7.3 для Matek H743 з рідним протоколом VESC на CAN (Flipsky, VESC 75200):
+- керування моторами по CAN;
+- телеметрія VESC в ArduPilot;
+- ліміти АКБ параметрами `VESC_BCUT_S`, `VESC_BCUT_E`, `VESC_IIN_MAX` — їх можна міняти з Mission Planner через хмару.
+
+Міст `road_follow/vesc_bridge.py` дає підключити **VESC Tool** по TCP (порт 65102) до VESC на CAN польотника через MAVLink (`CAN_FRAME`).
+Вмикається на веб-сторінці («VESC Tool через MAVLink») або окремо: `tools/vesc_bridge.py`.
+Тест без заліза: `python3 tools/vesc_bridge_test.py`.
+
 ## Тепловізор і RTSP-стрім
 
 * Тепловізор (`thermal.*`): формати `palette`, `y16` (Lepton/PureThermal), `tc001` (InfiRay P2 Pro,

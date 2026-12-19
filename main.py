@@ -87,6 +87,16 @@ class App:
             self.mav = MavLink(cfg["mavlink"])
             if cfg["mavlink"]["control_enabled"]:
                 self.sw = AutopilotSwitch(cfg["switch"], self.mav)
+        self.vesc = None
+        if cfg["vesc_bridge"]["enabled"]:
+            if self.mav is None:
+                log.warning("vesc_bridge: потрібен mavlink.enabled — міст не запущено")
+            else:
+                from road_follow.vesc_bridge import VescBridge
+                m = self.mav
+                self.vesc = VescBridge(cfg["vesc_bridge"], m.conn, m.tlock,
+                                       target=lambda: (m.target_sys, m.target_comp)).start()
+                m.can_handler = self.vesc.handle_mavlink
         self.web = WebServer(self, cfg["debug"]["web_port"])
 
     def _new_capture(self):
@@ -243,6 +253,7 @@ class App:
                        "active": bool(self.rtsp and self.rtsp.active),
                        "error": self.rtsp.error if self.rtsp else None},
             "obstacles": self._obs_status(),
+            "vesc": self.vesc.status() if self.vesc else None,
             "unsaved": self.settings.unsaved(),
             "restart_needed": sorted(self.settings.restart_needed),
         }

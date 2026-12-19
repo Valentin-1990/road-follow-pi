@@ -105,6 +105,14 @@ mavlink:
   rc_timeout_s: 0.5        # RC_CHANNELS не приходять стільки часу = пульт втрачено
   send_telemetry: true     # NAMED_VALUE_FLOAT rf_conf/rf_ang/rf_off у GCS
 
+vesc_bridge:               # VESC Tool -> TCP -> MAVLink CAN_FRAME -> CAN польотника (потрібен mavlink.enabled)
+  enabled: false
+  port: 65102              # у VESC Tool: Connection -> TCP, адреса цієї Pi, цей порт
+  bus: 1                   # шина CAN польотника (1 = CAN1, як CAN_P1_*)
+  bridge_id: 126           # CAN id мосту: <128 і не зайнятий жодним VESC
+  gateway_id: auto         # VESC "як по USB"; auto = найменший знайдений id
+  frame_interval_ms: 2.0   # пауза між кадрами (UART 115200 -> 3, 921600/USB -> 1)
+
 # ---------------- Перемикач з пульта ----------------
 switch:
   channel: 7               # RC-канал перемикача (у ArduRover: RC7_OPTION = 0, не MODE_CH!)

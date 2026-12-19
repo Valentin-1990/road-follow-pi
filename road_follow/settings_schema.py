@@ -22,6 +22,7 @@ LOCAL = {"capture.source": ["usb", "csi"]}
 OVR = {"switch.method": ["rc_override"]}
 THERM = {"thermal.enabled": [True]}
 OBS = {"obstacles.enabled": [True]}
+VB = {"vesc_bridge.enabled": [True]}
 
 SECTIONS = [
     dict(id="capture", title="Камера", fields=[
@@ -210,6 +211,22 @@ SECTIONS = [
         F("mavlink.rc_timeout_s", "float", "Тайм-аут пульта, с",
           "Стільки без RC_CHANNELS = пульт втрачено.", lock=True, min=0.2, max=3, step=0.1),
         F("mavlink.send_telemetry", "bool", "Слати rf_conf/rf_ang/rf_off у GCS"),
+    ]),
+    dict(id="vesc_bridge", title="VESC Tool через MAVLink", fields=[
+        F("vesc_bridge.enabled", "bool", "Міст для VESC Tool",
+          "VESC Tool підключається по TCP до цієї Pi, а пакети йдуть на CAN польотника через MAVLink "
+          "(CAN_FRAME). Потрібен MAVLink і CAN_P1_DRIVER=1 на польотнику.", apply="restart"),
+        F("vesc_bridge.port", "int", "TCP порт", "У VESC Tool: Connection -> TCP.", apply="restart",
+          min=1024, max=65535, step=1, show_if=VB),
+        F("vesc_bridge.bus", "int", "Шина CAN", "1 = CAN1.", apply="restart", min=1, max=2, step=1, show_if=VB),
+        F("vesc_bridge.bridge_id", "int", "CAN id мосту", "Менше 128 і не зайнятий жодним VESC.",
+          apply="restart", min=0, max=127, step=1, show_if=VB),
+        F("vesc_bridge.gateway_id", "str", "VESC за замовчуванням",
+          "Номер VESC, з яким VESC Tool говорить «як по USB»; auto — найменший знайдений.",
+          apply="restart", show_if=VB),
+        F("vesc_bridge.frame_interval_ms", "float", "Пауза між кадрами, мс",
+          "UART 115200 — 3 мс, 921600 або USB — 1 мс.", apply="restart", min=0.5, max=20, step=0.5,
+          show_if=VB),
     ]),
     dict(id="obstacles", title="Перешкоди", fields=[
         F("obstacles.enabled", "bool", "Виявляти перешкоди (нейромережа)",
