@@ -253,10 +253,19 @@ class App:
         if n is None:
             return {"enabled": False}
         d, lt = self.avoid.decision, n.latest
+        oc = self.cfg["obstacles"]
+        # реакція: очікування запуску моделі + сама модель + підтвердження + цикл керування
+        period = max(1.0 / max(0.1, oc["rate_hz"]), lt.infer_ms / 1000)
+        react = period + lt.infer_ms / 1000 + (oc["confirm_n"] - 1) * period + 1.0 / self.cfg["mavlink"]["rate_hz"]
+
+        def item(o):
+            dist = f" {o.dist:.1f} м" if o.dist is not None and o.dist < 100 else ""
+            return f"{o.name}{dist}"
         return {"enabled": True, "error": n.error, "state": d.state, "reason": d.reason,
                 "infer_ms": round(lt.infer_ms), "age_s": round(time.monotonic() - lt.t, 1) if lt.t else None,
-                "count": len(self.avoid.items),
-                "items": [f"{o.name} {o.conf:.2f}" for o in self.avoid.items[:6]]}
+                "count": len(self.avoid.items), "react_s": round(react, 2),
+                "stop_dist_m": oc["stop_dist_m"], "warn_dist_m": oc["warn_dist_m"],
+                "items": [item(o) for o in sorted(self.avoid.items, key=lambda o: o.dist or 1e9)[:6]]}
 
     # ================= застосування змін (у головному потоці) =================
     def _apply_pending(self):
@@ -328,7 +337,7 @@ class App:
         if self.task == "target" and self.tracker.state != "NONE" and self.tracker.W:
             ign = (self.tracker.x / self.tracker.W, self.tracker.y / self.tracker.H)
         dc = self.cfg["detector"]
-        d = self.avoid.update(of, now, oc, dc["horizon_frac"], self.res, ign, dc["hfov_deg"])
+        d = self.avoid.update(of, now, oc, self.res, ign, dc["hfov_deg"])
         cmd = apply_decision(cmd, d, oc, self.cfg["control"]["max_yaw_rate"])
         if d.state != self.obs_last and self.sw is not None and self.sw.state == "ACTIVE" \
                 and d.state in ("AVOID", "BLOCK", "NO_DATA") and self.mav and self.mav.link_ok:
@@ -452,7 +461,7 @@ class App:
 
     def _draw_obs(self, img):
         if self.obs_net is not None:
-            draw_obstacles(img, self.avoid, self.cfg["obstacles"], self.cfg["detector"]["horizon_frac"])
+            draw_obstacles(img, self.avoid, self.cfg["obstacles"])
         return img
 
     def _publish_placeholder(self):

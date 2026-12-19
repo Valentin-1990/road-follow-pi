@@ -28,6 +28,7 @@ class Obstacle:
     conf: float
     box: tuple                 # (x1, y1, x2, y2) — частки ширини/висоти кадру
     level: str = ""            # "" | far | avoid | block (заповнює AvoidPlanner)
+    dist: float = None         # оцінка відстані по землі, м (за нижнім краєм рамки)
 
 
 @dataclass
@@ -192,6 +193,18 @@ class Decision:
     side: int = 0              # AVOID/PASSING: бік об'їзду (-1 вліво, +1 вправо); у PASSING не повертаємо назад
 
 
+def near_of_dist(d, c):
+    """Відстань по землі, м -> «близькість» p (0 — горизонт, 1 — нижній рядок кадру)."""
+    return min(1.0, c["bottom_dist_m"] / max(1e-3, d))
+
+
+def dist_of_y(y, c):
+    """Рядок кадру (частка висоти) -> відстань по землі, м (плоска земля, горизонт obstacles.horizon_frac)."""
+    h = c["horizon_frac"]
+    p = (y - h) / (1 - h)
+    return c["bottom_dist_m"] / p if p > 1e-3 else float("inf")
+
+
 def corridor_half(p, c):
     """Півширина коридору (частка ширини кадру) на рядку з «близькістю» p (0 — горизонт, 1 — низ кадру)."""
     return max(0.01, 0.5 * c["corridor_width"] * p)
@@ -230,7 +243,7 @@ class AvoidPlanner:
             return None
         return xs[0] / Wm, xs[-1] / Wm
 
-    def update(self, of: ObstacleFrame, now, c, horizon, res=None, ignore_pt=None, hfov_deg=90.0):
+    def update(self, of: ObstacleFrame, now, c, res=None, ignore_pt=None, hfov_deg=90.0):
         """of — останній результат моделі; ignore_pt — (x, y) цілі «їзди до точки» (її не обходимо)."""
         if of is None or now - of.t > c["max_age_s"]:
             self.items = []
@@ -241,6 +254,8 @@ class AvoidPlanner:
                 self.decision = Decision("NO_DATA", None, 1.0, "немає даних моделі (ігнорую)", since=self.since)
             return self.decision
 
+        horizon = c["horizon_frac"]
+        p_warn, p_stop = near_of_dist(c["warn_dist_m"], c), near_of_dist(c["stop_dist_m"], c)
         new_result = of.t != self.last_t
         self.last_t = of.t
         allowed = {s.strip().lower() for s in str(c["classes"]).split(",") if s.strip()}
@@ -251,7 +266,7 @@ class AvoidPlanner:
             if allowed and o.name.lower() not in allowed:
                 continue
             x1, y1, x2, y2 = o.box
-            o = Obstacle(o.cls, o.name, o.conf, o.box)
+            o = Obstacle(o.cls, o.name, o.conf, o.box, dist=dist_of_y(y2, c))
             items.append(o)
             if ignore_pt is not None and x1 <= ignore_pt[0] <= x2 and y1 <= ignore_pt[1] <= y2:
                 o.level = "target"
@@ -262,16 +277,16 @@ class AvoidPlanner:
             hw = corridor_half(p, c)
             hwx = hw * (1.3 if self.state == "AVOID" else 1.0)   # гістерезис: під час об'їзду коридор ширший
             cx = 0.5
-            if x2 < cx - hwx or x1 > cx + hwx or p < c["warn_near"]:
+            if x2 < cx - hwx or x1 > cx + hwx or p < p_warn:
                 o.level = "far"
                 # поруч із коридором: якщо зараз повернути до центру дороги — зачепимо
                 hr = hw * c["return_zone"]
-                if p >= c["warn_near"] and not (x2 < cx - hr or x1 > cx + hr):
+                if p >= p_warn and not (x2 < cx - hr or x1 > cx + hr):
                     beside = True
                 continue
             in_core = not (x2 < cx - hw or x1 > cx + hw)
             # стоп — тільки якщо перешкода в самому коридорі (у зоні гістерезису лише продовжуємо об'їзд)
-            o.level = "block" if (p >= c["stop_near"] and in_core) else "avoid"
+            o.level = "block" if (p >= p_stop and in_core) else "avoid"
             if p > worst_p:
                 worst, worst_p = o, p
         self.items = items
@@ -352,9 +367,15 @@ def apply_decision(cmd, d: Decision, c, max_yaw):
 COLORS = {"block": (0, 0, 255), "avoid": (0, 140, 255), "far": (200, 200, 200), "target": (255, 0, 255)}
 
 
-def draw_obstacles(img, planner: AvoidPlanner, c, horizon):
+def draw_obstacles(img, planner: AvoidPlanner, c):
     H, W = img.shape[:2]
     lw = max(1, W // 400)
+    fs = 0.4 * lw
+    horizon = c["horizon_frac"]
+    # горизонт для відстаней (пунктир)
+    hy = int(horizon * H)
+    for x in range(0, W, 12 * lw):
+        cv2.line(img, (x, hy), (x + 6 * lw, hy), (255, 0, 255), 1)
     # коридор (ширина ровера з запасом), від горизонту до низу
     pts = []
     for p in (0.0, 1.0):
@@ -362,14 +383,27 @@ def draw_obstacles(img, planner: AvoidPlanner, c, horizon):
         y = (horizon + p * (1 - horizon)) * H
         pts.append(((W / 2 - hw, y), (W / 2 + hw, y)))
     poly = np.array([pts[0][0], pts[1][0], pts[1][1], pts[0][1]], np.int32)
-    col = {"BLOCK": (0, 0, 255), "AVOID": (0, 140, 255)}.get(planner.state, (255, 255, 255))
+    col = {"BLOCK": (0, 0, 255), "AVOID": (0, 140, 255), "PASSING": (0, 140, 255)}.get(planner.state,
+                                                                                    (255, 255, 255))
     cv2.polylines(img, [poly], True, col, lw, cv2.LINE_AA)
+    # позначки відстаней на коридорі: стоп (червона), об'їзд (помаранчева), сітка 5/10/20 м (сіра)
+    marks = [(d, (110, 110, 110)) for d in (5, 10, 20)] + \
+            [(c["warn_dist_m"], (0, 140, 255)), (c["stop_dist_m"], (0, 0, 255))]
+    for d, mc in marks:
+        p = near_of_dist(d, c)
+        if p >= 1.0 or p <= 0.02:
+            continue
+        y = int((horizon + p * (1 - horizon)) * H)
+        hw = int(corridor_half(p, c) * W)
+        cv2.line(img, (W // 2 - hw, y), (W // 2 + hw, y), mc, lw, cv2.LINE_AA)
+        cv2.putText(img, f"{d:g}m", (W // 2 + hw + 3, y + 4), cv2.FONT_HERSHEY_SIMPLEX, fs, mc, lw, cv2.LINE_AA)
     for o in planner.items:
         x1, y1, x2, y2 = o.box
         cl = COLORS.get(o.level, (160, 160, 160))
         p1, p2 = (int(x1 * W), int(y1 * H)), (int(x2 * W), int(y2 * H))
         cv2.rectangle(img, p1, p2, cl, 2 * lw if o.level in ("block", "avoid") else lw)
         label = o.name if o.name.isascii() else f"cls{o.cls}"     # OpenCV не малює кирилицю
-        cv2.putText(img, f"{label} {o.conf:.2f}", (p1[0], max(12, p1[1] - 4)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.4 * lw, cl, lw, cv2.LINE_AA)
+        dist = f" {o.dist:.1f}m" if o.dist is not None and o.dist < 100 else ""
+        cv2.putText(img, f"{label}{dist}", (p1[0], max(12, p1[1] - 4)),
+                    cv2.FONT_HERSHEY_SIMPLEX, fs, cl, lw, cv2.LINE_AA)
     return img

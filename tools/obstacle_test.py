@@ -13,21 +13,23 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import yaml
 
 from road_follow.controller import Command
-from road_follow.obstacles import AvoidPlanner, Obstacle, ObstacleFrame, apply_decision
+from road_follow.obstacles import AvoidPlanner, Obstacle, ObstacleFrame, apply_decision, dist_of_y
 
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 CFG = yaml.safe_load(open(os.path.join(ROOT, "config.yaml")))
-OC, HOR = CFG["obstacles"], CFG["detector"]["horizon_frac"]
-D0, TAN, HC = 1.5, math.tan(math.radians(45)), 0.8          # м до нижнього рядка, tan(FOV/2), висота камери
+OC = CFG["obstacles"]
+HOR, D0 = OC["horizon_frac"], OC["bottom_dist_m"]              # горизонт і м до нижнього рядка — як у налаштуваннях
+TAN, HC = math.tan(math.radians(45)), 0.8                      # tan(FOV/2), висота камери
 ROVER_W, ROVER_L, VMAX, DECEL = 1.0, 1.2, 2.0, 2.0
 MAX_YAW, CRUISE = 0.8, 0.6
 
 
 def project(ob, rx, ry, rh):
-    """Перешкода (x, y, ширина, висота) у світі -> рамка в кадрі (частки) або None."""
-    ox, oy, w, h = ob
+    """Перешкода (x, y, ширина, висота[, глибина, з'являється_в_с]) -> рамка в кадрі (частки) або None."""
+    ox, oy, w, h = ob[:4]
+    depth = ob[4] if len(ob) > 4 else w
     dx, dy = ox - rx, oy - ry
-    d = dx * math.cos(rh) + dy * math.sin(rh) - w / 2       # передня грань
+    d = dx * math.cos(rh) + dy * math.sin(rh) - depth / 2   # передня грань
     lat = -dx * math.sin(rh) + dy * math.cos(rh)            # + = вправо
     if d < 0.3:
         return None
@@ -41,14 +43,21 @@ def project(ob, rx, ry, rh):
 
 
 def clearance(ob, rx, ry, rh):
-    """Відстань від краю перешкоди до прямокутника ровера (<0 — зіткнення)."""
-    ox, oy, w, _ = ob
-    dx, dy = ox - rx, oy - ry
-    f = dx * math.cos(rh) + dy * math.sin(rh)
-    s = -dx * math.sin(rh) + dy * math.cos(rh)
-    qx = max(abs(f) - ROVER_L / 2, 0)
-    qy = max(abs(s) - ROVER_W / 2, 0)
-    return math.hypot(qx, qy) - w / 2
+    """Відстань від перешкоди (прямокутник) до прямокутника ровера (<0 — зіткнення)."""
+    ox, oy, w = ob[:3]
+    depth = ob[4] if len(ob) > 4 else w
+    best = 1e9
+    n = 12
+    for i in range(n + 1):          # точки по периметру перешкоди
+        for px, py in ((ox - depth / 2 + depth * i / n, oy - w / 2), (ox - depth / 2 + depth * i / n, oy + w / 2),
+                       (ox - depth / 2, oy - w / 2 + w * i / n), (ox + depth / 2, oy - w / 2 + w * i / n)):
+            dx, dy = px - rx, py - ry
+            f = dx * math.cos(rh) + dy * math.sin(rh)
+            sd = -dx * math.sin(rh) + dy * math.cos(rh)
+            qx, qy = abs(f) - ROVER_L / 2, abs(sd) - ROVER_W / 2
+            dd = math.hypot(max(qx, 0), max(qy, 0)) if (qx > 0 or qy > 0) else max(qx, qy)
+            best = min(best, dd)
+    return best
 
 
 def run(name, obstacles, oc_over=None, dead_model=False, target_on=None, t_end=30.0, name_cls="person"):
@@ -64,6 +73,8 @@ def run(name, obstacles, oc_over=None, dead_model=False, target_on=None, t_end=3
             next_model = t + 1.0 / oc["rate_hz"]
             items = []
             for ob in obstacles:
+                if len(ob) > 5 and t < ob[5]:
+                    continue
                 b = project(ob, rx, ry, rh)
                 if b:
                     items.append(Obstacle(0, name_cls, 0.8, b))
@@ -72,7 +83,7 @@ def run(name, obstacles, oc_over=None, dead_model=False, target_on=None, t_end=3
         if target_on is not None:
             b = project(target_on, rx, ry, rh)
             tgt = ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2) if b else None
-        d = pl.update(latest, t, oc, HOR, None, tgt, 90.0)
+        d = pl.update(latest, t, oc, None, tgt, 90.0)
         states.add(d.state)
         # базовий регулятор: тримати центр смуги (як дорога), далі — та сама apply_decision, що й у main.py
         base = Command(max(-MAX_YAW, min(MAX_YAW, -0.5 * ry - 1.2 * rh)), CRUISE, "TRACK")
@@ -111,16 +122,33 @@ def main():
     check(r, r["min_clear"] > 1.0 and "AVOID" not in r["states"] and "BLOCK" not in r["states"], "не реагує")
     r = run("стіна 8 м поперек дороги, 12 м", [(12, 0.0, 8.0, 1.0)], {"on_block": "wait"})
     check(r, r["min_clear"] > 0.3 and r["stopped"] is not None, "зупинився перед нею")
+    r = run("колода 8 м поперек, 25 м", [(25, 0.0, 8.0, 0.4, 0.4)])
+    gap = 25 - 0.2 - r["x"] - ROVER_L / 2
+    check(r, r["stopped"] is not None and OC["stop_dist_m"] < gap < OC["warn_dist_m"] + 1,
+          f"зупинився за {gap:.1f} м (об'їзд/стоп з {OC['warn_dist_m']:g} м)")
+    r = run("людина вибігла за 4 м (на 3-й с)", [(3 * 1.2 + 4.0, 0.0, 0.5, 1.7, 0.5, 3.0)], {"on_block": "wait"})
+    check(r, r["min_clear"] > 0.2, "встиг зупинитися або об'їхати")
+    r = run("людина вибігла за 2.5 м (на 3-й с)", [(3 * 1.2 + 2.5, 0.0, 0.5, 1.7, 0.5, 3.0)], {"on_block": "wait"})
+    check(r, r["min_clear"] > 0.0, "без зіткнення")
     r = run("модель не працює (no_data=stop)", [], dead_model=True)
     check(r, r["x"] < 0.5 and "NO_DATA" in r["states"], "не поїхав")
     r = run("ціль сама є людиною (їзда до точки)", [(12, 0.0, 0.5, 1.7)], target_on=(12, 0.0, 0.5, 1.7), t_end=5)
     check(r, "BLOCK" not in r["states"] and "AVOID" not in r["states"], "ціль не вважається перешкодою")
 
+    # оцінка відстані: перешкода на відомій відстані -> dist_of_y дає ту саму
+    errs = []
+    for dist in (3.0, 6.0, 12.0):
+        b = project((dist + 0.25, 0.0, 0.5, 1.7), 0, 0, 0)
+        errs.append(abs(dist_of_y(b[3], OC) - dist))
+    ok = max(errs) < 0.05
+    ok_all &= ok
+    print(f"{'відстань 3/6/12 м':34s}: похибка {max(errs):.3f} м -> {'PASS' if ok else 'FAIL'}")
+
     # мерехтіння: перешкода тільки на одному результаті моделі -> без реакції
     pl = AvoidPlanner()
     box = Obstacle(0, "person", 0.8, (0.45, 0.6, 0.55, 0.95))
-    d1 = pl.update(ObstacleFrame([box], 0.0), 0.05, OC, HOR)
-    d2 = pl.update(ObstacleFrame([], 0.2), 0.25, OC, HOR)
+    d1 = pl.update(ObstacleFrame([box], 0.0), 0.05, OC)
+    d2 = pl.update(ObstacleFrame([], 0.2), 0.25, OC)
     ok = d1.state == "CLEAR" and d2.state == "CLEAR"
     ok_all &= ok
     print(f"{'одиночна хибна детекція':34s}: {d1.state}, {d2.state} -> {'PASS' if ok else 'FAIL'}")
