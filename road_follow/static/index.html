@@ -18,7 +18,12 @@ header h1{font-size:15px;margin:0 8px 0 0;font-weight:600}
 button,select,input,textarea{font:inherit;color:var(--text)}
 button{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:6px 11px;cursor:pointer}
 button:hover{border-color:var(--acc)}button.primary{background:#1f4f80;border-color:#2c6aa8}
-button.danger{border-color:#5a2727;color:#ffb3b3}button:disabled{opacity:.45;cursor:not-allowed}
+button.danger{border-color:#5a2727;color:#ffb3b3}
+button.stop{background:#b3261e;border-color:#e0453a;color:#fff;font-weight:700;padding:6px 16px}
+button.go{background:#1d6b3a;border-color:#2f9a57;color:#fff;font-weight:600}
+#video.aim{cursor:crosshair;outline:2px solid #ff4dff;outline-offset:-2px}
+.tbar{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.url{font-family:ui-monospace,monospace;font-size:12px;background:#0f151b;border:1px solid var(--line);border-radius:4px;padding:3px 6px;user-select:all}button:disabled{opacity:.45;cursor:not-allowed}
 main{display:grid;grid-template-columns:minmax(320px,1fr) minmax(360px,520px);gap:12px;padding:12px}
 @media(max-width:900px){main{grid-template-columns:1fr}}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:12px}
@@ -27,8 +32,8 @@ main{display:grid;grid-template-columns:minmax(320px,1fr) minmax(360px,520px);ga
 #video{width:100%;border-radius:6px;background:#000;display:block;image-rendering:pixelated;cursor:crosshair}
 .vtools{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px;font-size:13px;color:var(--dim)}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:8px}
-.stat{background:#121a21;border:1px solid var(--line);border-radius:6px;padding:6px 8px}
-.stat b{display:block;font-size:17px;font-weight:600;font-variant-numeric:tabular-nums}
+.stat{background:#121a21;border:1px solid var(--line);border-radius:6px;padding:6px 8px;min-width:0}
+.stat b{display:block;font-size:17px;font-weight:600;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .stat span{font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.04em}
 .bar{height:6px;background:#0c1014;border-radius:3px;overflow:hidden;margin-top:4px}.bar i{display:block;height:100%;background:var(--acc)}
 .rc{display:grid;grid-template-columns:28px 1fr 44px;gap:4px 8px;align-items:center;font-size:12px;font-variant-numeric:tabular-nums}
@@ -81,7 +86,10 @@ h3{margin:0 0 8px;font-size:13px;color:var(--dim);font-weight:600;text-transform
   <span class="chip" id="c_mode">—</span>
   <span class="chip" id="c_road">—</span>
   <span class="chip" id="c_fps">—</span>
+  <span class="chip" id="c_task">—</span>
   <span class="spacer"></span>
+  <button class="go" id="b_go" style="display:none" title="Старт без перемикача на пульті">▶ Їхати</button>
+  <button class="stop" id="b_stop" style="display:none" title="Зупинити і поставити HOLD">■ СТОП</button>
   <button class="primary" id="b_save">Зберегти</button>
   <button id="b_revert" title="Повернути збережені значення">Відкинути</button>
   <button id="b_more">⋯</button>
@@ -101,11 +109,30 @@ h3{margin:0 0 8px;font-size:13px;color:var(--dim);font-weight:600;text-transform
     <div class="panel">
       <img id="video" src="/stream" alt="відео">
       <div class="vtools">
-        <label><input type="checkbox" id="clickHorizon"> клік по відео = горизонт</label>
+        <label>Клік по відео:
+          <select id="clickMode" style="width:auto">
+            <option value="none">нічого</option><option value="target">🎯 ціль (їхати до точки)</option>
+            <option value="horizon">горизонт</option></select></label>
         <span class="spacer"></span>
         <select id="viewSel" style="width:auto"><option value="overlay">з розміткою</option><option value="raw">без розмітки</option><option value="mask">тільки маска</option></select>
         <button id="b_rec">Запис</button>
       </div>
+    </div>
+    <div class="panel" id="tgtPanel">
+      <h3>Їзда до точки</h3>
+      <div class="tbar">
+        <button id="b_aim">🎯 Вибрати ціль на відео</button>
+        <button id="b_tclear">✖ Скасувати ціль</button>
+        <span id="tgtInfo" class="help" style="margin:0"></span>
+      </div>
+      <div class="bar" style="margin-top:8px"><i id="tgtProg" style="width:0"></i></div>
+      <div class="help">Виберіть помітний об'єкт (дерево, кущ, вхід у тунель) — Pi поїде прямо до нього і зупиниться поруч.
+        Їде тільки коли автопілот увімкнено (перемикач або «▶ Їхати»). Повторний клік — нова ціль на ходу.</div>
+    </div>
+    <div class="panel" id="streamPanel" style="display:none">
+      <h3>RTSP стрім</h3>
+      <div class="tbar"><span class="url" id="rtspUrl"></span><span id="rtspInfo" class="help" style="margin:0"></span></div>
+      <div class="help">Відкрийте в VLC (Медіа → Відкрити мережевий потік), Mission Planner, QGroundControl або на Pi #1.</div>
     </div>
     <div class="panel">
       <h3>Стан</h3>
@@ -224,12 +251,23 @@ async function poll(){
  chip('c_road',!s.camera?(s.camera_error?'камера: помилка':'немає камери'):(s.road_ok?`дорога ${Math.round(s.confidence*100)}%`:'дороги не видно'),!s.camera?'bad':(s.road_ok&&s.confidence>0.6?'ok':'warn'));
  chip('c_fps',`${s.fps} fps${s.cpu_temp?` · ${s.cpu_temp}°C`:''}`,s.cpu_temp>75?'bad':'');
  showCamErr();$('c_road').title=s.camera_source||s.camera_error||'';
+ const t=s.target;
+ chip('c_task',s.task==='target'?('Завдання: ціль'+(t?' · '+({TRACKING:'бачу',LOST:'втрачено',REACHED:'досягнуто',TIMEOUT:'час вийшов'}[t.state]||t.state):'')):'Завдання: дорога',
+  s.task==='target'?(t&&t.state==='TRACKING'?'ok':(t&&t.state==='REACHED'?'ok':'warn')):'');
+ $('tgtInfo').textContent=t?`${t.state}${t.reason?' — '+t.reason:''} · впевненість ${t.conf} · ${t.method} · ${t.elapsed} с`:'ціль не вибрано';
+ $('tgtProg').style.width=t?(t.progress*100)+'%':'0';
+ $('b_stop').style.display=s.control_enabled?'':'none';
+ $('b_go').style.display=s.control_enabled&&s.web_engage?'':'none';
+ $('b_go').disabled=s.switch_state!=='OFF';
+ const st=s.stream;$('streamPanel').style.display=st.enabled?'':'none';
+ if(st.enabled){$('rtspUrl').textContent=`rtsp://${location.hostname}:${st.port}/${st.path}`;
+  $('rtspInfo').textContent=st.error?('⚠ '+st.error):(st.active?`глядачів: ${st.clients}`:'ніхто не дивиться')}
  $('stats').innerHTML=[
   stat('Впевненість',s.confidence==null?'—':s.confidence.toFixed(2),s.confidence??0),
   stat('Кут, °',fmt(s.angle_deg)),stat('Зсув',fmt(s.offset)),
   stat('Команда',fmt(s.cmd_state)),stat('Поворот, рад/с',fmt(s.yaw_rate)),stat('Газ',fmt(s.thrust),s.thrust??0),
   stat('Керує зараз',s.drive?'ТАК':'ні'),stat('Причина',s.switch_reason||'—'),
-  stat('Камера',s.camera_source||'—'),stat('Навантаження',fmt(s.load)),stat('Запис',s.recording?'йде':'ні')].join('');
+  stat('Камера',(s.thermal?'🌡 ':'')+(s.camera_source||'—')),stat('Навантаження',fmt(s.load)),stat('Запис',s.recording?'йде':'ні')].join('');
  $('b_rec').textContent=s.recording?'⏹ Зупинити запис':'⏺ Запис кадрів';
  if(s.rc){$('rcPanel').style.display='';const on=values['switch.on_pwm']?.value,off=values['switch.off_pwm']?.value;
   const pos=p=>((p-900)/1200*100).toFixed(1);let h='';
@@ -246,8 +284,17 @@ $('b_restart').onclick=()=>act('restart');$('b_reset_model').onclick=()=>act('re
 $('b_more').onclick=()=>$('more').classList.toggle('show');
 $('viewSel').onchange=e=>setValue('debug.view',e.target.value);
 $('b_rec').onclick=()=>setValue('debug.record_every_n',status.recording?0:15);
-$('video').onclick=e=>{if(!$('clickHorizon').checked)return;const r=e.target.getBoundingClientRect();
- setValue('detector.horizon_frac',+((e.clientY-r.top)/r.height).toFixed(2))};
+function setClickMode(m){$('clickMode').value=m;$('video').classList.toggle('aim',m==='target');localStorage.clickMode=m}
+$('clickMode').onchange=e=>setClickMode(e.target.value);setClickMode(localStorage.clickMode||'none');
+$('video').onclick=async e=>{const m=$('clickMode').value;const r=e.target.getBoundingClientRect();
+ const x=+((e.clientX-r.left)/r.width).toFixed(3),y=+((e.clientY-r.top)/r.height).toFixed(3);
+ if(m==='horizon')setValue('detector.horizon_frac',+y.toFixed(2));
+ else if(m==='target'){const res=await api('/api/target',{x,y});toast((res.ok?'🎯 ':'⚠ ')+res.msg)}};
+$('b_aim').onclick=()=>{setClickMode('target');toast('Клікніть по відео на цілі')};
+$('b_tclear').onclick=async()=>{const r=await api('/api/target',{clear:true});toast(r.msg)};
+$('b_stop').onclick=async()=>{const r=await api('/api/drive',{cmd:'stop'});toast((r.ok?'■ ':'⚠ ')+r.msg)};
+$('b_go').onclick=async()=>{if(!confirm('Увімкнути автопілот Pi зі сторінки?'))return;
+ const r=await api('/api/drive',{cmd:'start'});toast((r.ok?'▶ ':'⚠ ')+r.msg)};
 $('video').onerror=()=>setTimeout(()=>{$('video').src='/stream?'+Date.now()},2000);
 loadSchema().then(()=>$('viewSel').value=values['debug.view'].value);poll();setInterval(poll,700);setInterval(refreshValues,5000);
 </script>

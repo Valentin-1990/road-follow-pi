@@ -8,6 +8,8 @@
   GET  /api/cameras      знайдені USB і CSI камери
   POST /api/set          {"path": value, ...}  — застосувати одразу
   POST /api/action       {"name": "save|revert|defaults|restart|reset_model"}
+  POST /api/target       {"x": 0..1, "y": 0..1} — їхати до точки; {"clear": true} — скасувати
+  POST /api/drive        {"cmd": "start"} / {"cmd": "stop"}
   GET  /api/config.yaml  повна поточна конфігурація
 """
 import base64
@@ -111,6 +113,10 @@ class WebServer:
                     return self._send(200, app.submit(data))
                 if path == "/api/action":
                     return self._send(200, app.action(str(data.get("name", ""))))
+                if path == "/api/target":
+                    return self._send(200, app.set_target(data))
+                if path == "/api/drive":
+                    return self._send(200, app.drive_cmd(data))
                 self._send(404, {"error": "not found"})
 
             def _stream(self):

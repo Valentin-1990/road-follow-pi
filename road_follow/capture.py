@@ -15,6 +15,8 @@ import logging
 
 import cv2
 
+from .thermal import ThermalProcessor, needs_raw
+
 log = logging.getLogger("capture")
 
 # службові відеопристрої Pi, які не є камерами
@@ -23,8 +25,9 @@ _PI_INTERNAL = ("bcm2835-codec", "bcm2835-isp", "rpi-hevc-dec", "pispbe", "unica
 
 # ---------------- джерела ----------------
 class OpenCVSource:
-    def __init__(self, c):
+    def __init__(self, c, tcfg=None):
         src = c["source"]
+        raw = needs_raw(tcfg or {})
         self.loop_file = src == "file"
         self.period = 0.0
         if src == "file":
@@ -35,7 +38,11 @@ class OpenCVSource:
             dev = str(c["usb_device"])
             dev = int(dev) if dev.isdigit() else dev
             self.cap = cv2.VideoCapture(dev, cv2.CAP_V4L2)
-            if c.get("usb_fourcc", "auto") != "auto":
+            if raw:   # тепловізор: сирі 16-бітні дані без перетворення в RGB
+                fourcc = "Y16 " if tcfg["format"] == "y16" else "YUYV"
+                self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fourcc))
+                self.cap.set(cv2.CAP_PROP_CONVERT_RGB, 0)
+            elif c.get("usb_fourcc", "auto") != "auto":
                 self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*c["usb_fourcc"]))
             self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(c["width"]))
             self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(c["height"]))
@@ -54,9 +61,11 @@ class OpenCVSource:
             self.name = "RTSP " + url.split("@")[-1]   # без логіна/пароля в логах
         if not self.cap.isOpened():
             raise IOError(f"не вдалося відкрити {self.name}")
+        self.w = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        self.h = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         if src == "usb":
-            w, h = self.cap.get(cv2.CAP_PROP_FRAME_WIDTH), self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT)
-            log.info("%s: %dx%d @ %.0f fps", self.name, w, h, self.cap.get(cv2.CAP_PROP_FPS))
+            log.info("%s: %dx%d @ %.0f fps%s", self.name, self.w, self.h, self.cap.get(cv2.CAP_PROP_FPS),
+                     " (сирі дані тепловізора)" if raw else "")
 
     def read(self):
         ok, frame = self.cap.read()
@@ -88,6 +97,7 @@ class PiCameraSource:
         self.cam.configure(cfg)
         self.cam.start()
         self.name = f"CSI #{num}"
+        self.w, self.h = cfg["main"]["size"]
         log.info("%s: %s", self.name, cfg["main"]["size"])
 
     def read(self):
@@ -100,15 +110,15 @@ class PiCameraSource:
             self.cam.close()
 
 
-def open_source(c):
+def open_source(c, tcfg=None):
     if c["source"] == "csi":
         return PiCameraSource(c)
-    return OpenCVSource(c)
+    return OpenCVSource(c, tcfg)
 
 
 def transform(frame, c):
     """Поворот / дзеркало / обмін R-B — для всіх джерел."""
-    if c.get("swap_rb"):
+    if c.get("swap_rb") and frame.ndim == 3 and frame.shape[2] == 3:
         frame = frame[..., ::-1]
     rot = int(c.get("rotate", 0))
     if rot == 90:
@@ -127,8 +137,14 @@ def transform(frame, c):
 
 # ---------------- потік захоплення ----------------
 class LatestFrameCapture:
-    def __init__(self, cfg: dict):
+    """thermal_cfg — секція thermal (якщо enabled, кадр проходить через ThermalProcessor).
+    on_frame(frame) — необов'язковий виклик для кожного нового кадру (RTSP-стрім)."""
+
+    def __init__(self, cfg: dict, thermal_cfg: dict = None, on_frame=None):
         self.c = cfg
+        self.tc = thermal_cfg or {"enabled": False}
+        self.on_frame = on_frame
+        self.thermal = ThermalProcessor(self.tc)
         self._lock = threading.Lock()
         self._frame = None
         self._ts = 0.0
@@ -149,7 +165,7 @@ class LatestFrameCapture:
     def _run(self):
         while not self._stop.is_set():
             try:
-                src = open_source(self.c)
+                src = open_source(self.c, self.tc)
             except Exception as e:
                 self.error = str(e)
                 log.warning("%s — повтор через 2 с", e)
@@ -170,11 +186,18 @@ class LatestFrameCapture:
                         time.sleep(0.05)
                         continue
                     fails = 0
+                    if self.tc.get("enabled"):
+                        frame = self.thermal.process(frame, src.w, src.h)
                     frame = transform(frame, self.c)
                     with self._lock:
                         self._frame = frame
                         self._ts = time.monotonic()
                         self._seq += 1
+                    if self.on_frame:
+                        try:
+                            self.on_frame(frame)
+                        except Exception as e:
+                            log.debug("on_frame: %s", e)
             except Exception as e:
                 self.error = str(e)
                 log.warning("помилка захоплення: %s", e)

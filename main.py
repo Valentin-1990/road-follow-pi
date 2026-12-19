@@ -1,26 +1,30 @@
 #!/usr/bin/env python3
-"""Візуальне утримання платформи на дорозі (друга Raspberry Pi).
+"""Візуальне утримання платформи на дорозі та їзда до вибраної точки (друга Raspberry Pi).
 
   python3 main.py                       # з config.yaml (+ config.local.yaml з веб-сторінки)
-  python3 main.py --source video.mp4    # офлайн-тест на записаному відео
-Налаштування: http://<ip-pi2>:8080
+  python3 main.py --source video.mp4    # офлайн-тест (також /dev/video0, csi, rtsp://...)
+Налаштування: http://<ip-pi2>:8080       RTSP-стрім: rtsp://<ip-pi2>:8554/road
 """
 import argparse
+import collections
 import logging
 import math
 import os
 import queue
 import sys
+import threading
 import time
 
 import cv2
 import numpy as np
 
 from road_follow.capture import LatestFrameCapture
-from road_follow.detector import RoadDetector, draw_overlay
 from road_follow.controller import RoadController
+from road_follow.detector import RoadDetector, draw_overlay
 from road_follow.settings import Settings, set_path
 from road_follow.settings_schema import SECTIONS, FIELDS
+from road_follow.target import PointTracker
+from road_follow.thermal import colorize
 from road_follow.web import WebServer
 
 log = logging.getLogger("main")
@@ -53,14 +57,22 @@ class App:
         self.pending = queue.Queue()
         self.want_restart = False
         self.res = self.cmd = None
-        self.frame = None
+        self.frame = None            # останній кадр для обробки (у тепловізора — сірий)
         self.fps = 0.0
         self.drive = False
         self.rec_dir = None
+        self.task = "road"           # road — тримати дорогу; target — їхати до точки
+        self.last_msg = ""
 
-        self.cap = LatestFrameCapture(cfg["capture"]).start()
+        self.rtsp = None
+        if cfg["stream"]["enabled"]:
+            from road_follow.rtsp_out import RtspOut
+            self.rtsp = RtspOut(cfg["stream"])
+        self.cap = self._new_capture()
         self.det = RoadDetector(cfg["detector"])
         self.ctl = RoadController(cfg["control"])
+        self.ctl_t = RoadController(cfg["control"])     # окремий регулятор для їзди до точки
+        self.tracker = PointTracker(cfg["target"], cfg["detector"])
         self.mav = self.sw = None
         if cfg["mavlink"]["enabled"]:
             from road_follow.mavlink_link import MavLink
@@ -70,10 +82,39 @@ class App:
                 self.sw = AutopilotSwitch(cfg["switch"], self.mav)
         self.web = WebServer(self, cfg["debug"]["web_port"])
 
+    def _new_capture(self):
+        return LatestFrameCapture(self.cfg["capture"], self.cfg["thermal"], on_frame=self._on_raw_frame).start()
+
+    def display(self, frame):
+        """Кадр для показу/стріму: у тепловізора — з палітрою."""
+        if self.cfg["thermal"]["enabled"]:
+            return colorize(frame, self.cfg["thermal"]["palette"])
+        return frame
+
+    def _on_raw_frame(self, frame):
+        """Викликається з потоку камери: «чистий» RTSP-стрім іде з повною частотою кадрів."""
+        if self.rtsp is not None and self.rtsp.active and self.cfg["stream"]["content"] == "raw":
+            self.rtsp.push(self.display(frame))
+
     # ================= API для веб-сторінки (викликається з потоків веб-сервера) =================
     @property
     def driving(self):
         return self.sw is not None and self.sw.state in ("ACTIVE", "ENGAGING", "RELEASING")
+
+    def _call(self, fn, timeout=1.5):
+        """Виконати fn у головному потоці і дочекатися результату."""
+        box, ev = {}, threading.Event()
+
+        def run():
+            try:
+                box["r"] = fn()
+            except Exception as e:      # не валимо головний цикл
+                box["r"] = {"ok": False, "msg": f"помилка: {e}"}
+            ev.set()
+        self.pending.put(("__call__", run))
+        if not ev.wait(timeout):
+            return {"ok": False, "msg": "немає відповіді від головного циклу"}
+        return box["r"]
 
     def schema(self):
         return {"sections": SECTIONS, "values": self.settings.describe(),
@@ -85,7 +126,7 @@ class App:
         for path, v in ok.items():
             f = FIELDS[path]
             if f["lock"] and self.driving:
-                errors[path] = "не можна, поки Pi керує ровером — опустіть перемикач"
+                errors[path] = "не можна, поки Pi керує ровером — опустіть перемикач або натисніть СТОП"
                 continue
             if path in self.settings.cli:
                 errors[path] = "задано з командного рядка (--source)"
@@ -117,20 +158,63 @@ class App:
             return {"ok": True, "msg": "модель дороги скинуто — візьметься новий зразок"}
         return {"ok": False, "msg": f"невідома дія {name}"}
 
+    def set_target(self, data):
+        """Клік по відео: {"x": 0..1, "y": 0..1} — нова ціль; {"clear": true} — скасувати."""
+        def do():
+            if data.get("clear"):
+                self.tracker.clear()
+                self.task = "road"
+                if self.sw and self.sw.active:
+                    self.ctl.reset()
+                return {"ok": True, "msg": "ціль скасовано — завдання: дорога"}
+            if self.frame is None:
+                return {"ok": False, "msg": "немає кадру з камери"}
+            try:
+                x, y = float(data["x"]), float(data["y"])
+            except (KeyError, TypeError, ValueError):
+                return {"ok": False, "msg": "потрібні x, y"}
+            if not self.tracker.set(self.frame, x, y):
+                return {"ok": False, "msg": self.tracker.reason}
+            self.task = "target"
+            self.ctl_t.reset()
+            log.info("нова ціль: x=%.2f y=%.2f", x, y)
+            if self.mav and self.mav.link_ok:
+                self.mav.statustext("RF new target")
+            return {"ok": True, "msg": "ціль захоплено" + (" — Pi їде до неї" if self.sw and self.sw.active else "")}
+        return self._call(do)
+
+    def drive_cmd(self, data):
+        cmd = data.get("cmd")
+
+        def do():
+            if self.sw is None:
+                return {"ok": False, "msg": "керування вимкнено (MAVLink → Дозволити керування)"}
+            if cmd == "stop":
+                ok, msg = self.sw.web_stop()
+            elif cmd == "start":
+                ok, msg = self.sw.web_start()
+            else:
+                return {"ok": False, "msg": "cmd: start | stop"}
+            return {"ok": ok, "msg": msg}
+        return self._call(do)
+
     def snapshot_jpeg(self):
         f = self.frame
         if f is None:
             return None
-        ok, jpg = cv2.imencode(".jpg", f, [cv2.IMWRITE_JPEG_QUALITY, 95])
+        ok, jpg = cv2.imencode(".jpg", self.display(f), [cv2.IMWRITE_JPEG_QUALITY, 95])
         return jpg.tobytes() if ok else None
 
     def status(self):
         res, cmd, mav, sw = self.res, self.cmd, self.mav, self.sw
+        sc = self.cfg["stream"]
         st = {
             "fps": round(self.fps, 1), "cpu_temp": cpu_temp(),
             "load": round(os.getloadavg()[0], 2) if hasattr(os, "getloadavg") else None,
             "camera": self.frame is not None and time.monotonic() - self.cap.read()[1] < 2,
             "camera_source": self.cap.source_name, "camera_error": self.cap.error,
+            "thermal": bool(self.cfg["thermal"]["enabled"]),
+            "task": self.task, "target": self.tracker.info(),
             "road_ok": bool(res and res.ok), "confidence": round(res.confidence, 3) if res else None,
             "angle_deg": round(math.degrees(res.angle_rad), 1) if res else None,
             "offset": round(res.offset, 3) if res else None,
@@ -143,7 +227,14 @@ class App:
             "rc": [mav.rc_pwm(i) for i in range(1, 19)] if mav else None,
             "switch_channel": self.cfg["switch"]["channel"],
             "switch_state": sw.state if sw else None, "switch_reason": sw.reason if sw else None,
+            "engaged_by": sw.engaged_by if sw else None,
+            "web_engage": bool(self.cfg["switch"]["allow_web_engage"]),
             "control_enabled": sw is not None, "locked": self.driving,
+            "stream": {"enabled": self.rtsp is not None,
+                       "port": sc["port"], "path": sc["path"],
+                       "clients": self.rtsp.clients if self.rtsp else 0,
+                       "active": bool(self.rtsp and self.rtsp.active),
+                       "error": self.rtsp.error if self.rtsp else None},
             "unsaved": self.settings.unsaved(),
             "restart_needed": sorted(self.settings.restart_needed),
         }
@@ -157,6 +248,9 @@ class App:
                 path, v = self.pending.get_nowait()
             except queue.Empty:
                 break
+            if path == "__call__":
+                v()
+                continue
             if path == "__reset_model__":
                 self.det.reset()
                 continue
@@ -178,14 +272,38 @@ class App:
         if recapture:
             log.info("перепідключення камери")
             self.cap.stop()
-            self.cap = LatestFrameCapture(self.cfg["capture"]).start()
+            self.cap = self._new_capture()
             self.det.reset()
+            if self.tracker.state != "NONE":
+                self.tracker.clear()
+                self.task = "road"
+                if self.sw:
+                    self.sw.finish("camera changed")
 
     # ================= головний цикл =================
+    def _target_step(self):
+        """Їзда до точки: трекер -> регулятор (свої швидкість/пороги поверх control.*)."""
+        t = self.cfg["target"]
+        tres = self.tracker.update(self.frame)
+        self.ctl_t.c = collections.ChainMap(
+            {"cruise_thrust": t["cruise_thrust"] * (1 - t["slow_near"] * self.tracker.progress()),
+             "min_confidence": t["min_confidence"], "lost_timeout_s": t["lost_timeout_s"], "k_offset": 0.0},
+            self.cfg["control"])
+        if self.tracker.finished:
+            if self.sw:
+                self.sw.finish(f"target: {self.tracker.state}")
+            driving = self.sw is not None and self.sw.state in ("ACTIVE", "ENGAGING", "BLOCKED")
+            if self.mav and self.mav.link_ok and self.last_msg != self.tracker.state and driving \
+                    and self.sw.reason.startswith("target"):
+                self.mav.statustext(f"RF target {self.tracker.state}")
+            self.last_msg = self.tracker.state
+        return tres
+
     def run(self):
         cfg = self.cfg
-        last_seq, last_web, n_frames = 0, 0.0, 0
+        last_seq, last_web, n_frames, ts = 0, 0.0, 0, 0.0
         fps_t, fps_n = time.monotonic(), 0
+        tres = None
         log.info("старт; сторінка налаштувань: http://<ip>:%d", cfg["debug"]["web_port"])
         try:
             while not self.want_restart:
@@ -194,17 +312,29 @@ class App:
                 frame, ts, seq = self.cap.read()
                 fresh = frame is not None and (t0 - ts) < cfg["capture"]["max_frame_age_s"]
 
-                if fresh and seq != last_seq:
+                new_frame = fresh and seq != last_seq
+                if new_frame:
                     last_seq = seq
                     self.frame = frame
                     self.res = self.det.process(frame)
+                    if self.task == "target":
+                        tres = self._target_step()
                     n_frames += 1
                     fps_n += 1
                     self._record(frame, n_frames)
                 elif not fresh:
                     self.res = None
-                res = self.res
-                cmd = self.cmd = self.ctl.update(res)
+                    tres = None
+
+                if self.task == "target":
+                    if self.tracker.finished or self.tracker.state == "NONE":
+                        cmd = self.ctl_t.update(None)
+                        cmd.state, cmd.yaw_rate, cmd.thrust = "STOP", 0.0, 0.0
+                    else:
+                        cmd = self.ctl_t.update(tres if fresh else None)
+                else:
+                    cmd = self.ctl.update(self.res)
+                self.cmd = cmd
 
                 # ---- MAVLink ----
                 self.drive = False
@@ -213,12 +343,21 @@ class App:
                         if self.sw:
                             if not self.sw.active:
                                 self.ctl.reset()
-                            self.sw.update(cmd.state)
+                                self.ctl_t.reset()
+                            self.sw.update(cmd.state, self.task)
                             self.drive = self.sw.drive(cmd, cfg["control"]["max_yaw_rate"])
-                        if cfg["mavlink"]["send_telemetry"] and self.mav.link_ok and res is not None:
-                            self.mav.send_telemetry(res.confidence, res.angle_rad, res.offset)
+                        if cfg["mavlink"]["send_telemetry"] and self.mav.link_ok and self.res is not None:
+                            self.mav.send_telemetry(self.res.confidence, self.res.angle_rad, self.res.offset)
                     except Exception:
                         log.exception("помилка MAVLink (продовжуємо)")
+
+                # ---- RTSP з розміткою ----
+                if (new_frame and self.rtsp is not None and self.rtsp.active
+                        and cfg["stream"]["content"] == "overlay"):
+                    try:
+                        self.rtsp.push(self._overlay(self.rtsp.w))
+                    except Exception:
+                        log.exception("RTSP")
 
                 # ---- відео у браузер ----
                 if t0 - fps_t >= 1.0:
@@ -253,7 +392,11 @@ class App:
             os.makedirs(self.rec_dir, exist_ok=True)
             log.info("запис кадрів у %s", self.rec_dir)
         if n % n_every == 0:
-            cv2.imwrite(os.path.join(self.rec_dir, f"{n:07d}.jpg"), self.frame)
+            cv2.imwrite(os.path.join(self.rec_dir, f"{n:07d}.jpg"), self.display(frame))
+
+    def _overlay(self, out_width=None):
+        tr = self.tracker if self.tracker.state != "NONE" else None
+        return draw_overlay(self.display(self.frame), self.res, text=False, out_width=out_width, tracker=tr)
 
     def _publish_placeholder(self):
         """Заглушка замість замороженого кадру, коли камери немає."""
@@ -269,16 +412,17 @@ class App:
     def _publish(self):
         cfg, res = self.cfg, self.res
         view = cfg["debug"]["view"]
-        frame = self.frame
-        if view == "raw" or res is None or res.mask is None:
-            s = cfg["detector"]["proc_width"] / frame.shape[1]
-            vis = cv2.resize(frame, (int(frame.shape[1] * s), int(frame.shape[0] * s)))
-        elif view == "mask":
-            vis = cv2.resize(frame, (res.mask.shape[1], int(frame.shape[0] * res.scale)))
-            vis[:] = 0
+        frame = self.display(self.frame)
+        pw = cfg["detector"]["proc_width"]
+        if view == "mask" and res is not None and res.mask is not None:
+            vis = np.zeros((int(frame.shape[0] * res.scale), res.mask.shape[1], 3), np.uint8)
             vis[res.horizon_y:][res.mask > 0] = (255, 255, 255)
+        elif view == "raw" or res is None:
+            vis = cv2.resize(frame, (pw, int(frame.shape[0] * pw / frame.shape[1])))
+            if self.tracker.state != "NONE":
+                self.tracker.draw(vis, pw / max(1, self.tracker.W))
         else:
-            vis = draw_overlay(frame, res, text=False)   # цифри — у панелі «Стан» на сторінці
+            vis = self._overlay()
         ok, jpg = cv2.imencode(".jpg", vis, [cv2.IMWRITE_JPEG_QUALITY, int(cfg["debug"]["jpeg_quality"])])
         if ok:
             self.web.publish(jpg.tobytes())
@@ -287,7 +431,7 @@ class App:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.yaml"))
-    ap.add_argument("--source", help="перевизначити RTSP url / шлях до відео")
+    ap.add_argument("--source", help="перевизначити джерело: rtsp://..., /dev/video0, csi, файл")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s: %(message)s")
     App(args).run()

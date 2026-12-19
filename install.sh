@@ -15,13 +15,14 @@ fi
 
 step() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
 
-step "1/6 Системні пакети (OpenCV з GStreamer, ffmpeg, git)"
+step "1/6 Системні пакети (OpenCV з GStreamer, ffmpeg, git, RTSP-сервер)"
 sudo apt-get update
 sudo apt-get install -y \
   python3-opencv python3-numpy python3-yaml python3-venv python3-pip \
   ffmpeg git v4l-utils \
   gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
-  gstreamer1.0-plugins-bad gstreamer1.0-libav
+  gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav \
+  python3-gi gir1.2-gst-rtsp-server-1.0 gstreamer1.0-rtsp
 
 # CSI-камери (шлейф): Picamera2 є тільки в репозиторії Raspberry Pi OS
 if apt-cache show python3-picamera2 >/dev/null 2>&1; then
@@ -42,6 +43,13 @@ sudo usermod -aG dialout,video "$RUN_USER"
 step "4/6 Перевірка бібліотек"
 "$DIR/.venv/bin/python" - <<'PY'
 import re, cv2, numpy, yaml, pymavlink
+try:
+    import gi
+    gi.require_version("GstRtspServer", "1.0")
+    from gi.repository import GstRtspServer  # noqa: F401
+    print("RTSP-сервер: є")
+except Exception:
+    print("RTSP-сервер: немає (стрім не працюватиме)")
 try:
     import picamera2  # noqa: F401
     print("picamera2: є (CSI-камери доступні)")

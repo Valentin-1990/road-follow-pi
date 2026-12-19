@@ -255,33 +255,44 @@ class RoadDetector:
         return int(starts[k]), int(ends[k])
 
 
-def draw_overlay(frame, res: RoadResult, status_lines=(), text=True):
-    """Візуалізація у proc-масштабі (для веб-відладки)."""
-    s = res.scale
+def draw_overlay(frame, res: RoadResult, status_lines=(), text=True, out_width=None, tracker=None,
+                 road=True):
+    """Візуалізація. out_width — ширина результату (за замовчуванням = ширина обробки);
+    tracker — PointTracker, якщо треба намалювати ціль; road=False — без маски дороги."""
     H0, W0 = frame.shape[:2]
-    img = cv2.resize(frame, (int(W0 * s), int(round(H0 * s))))
+    pw = res.mask.shape[1] if res is not None and res.mask is not None else int(W0 * (res.scale if res else 1))
+    ow = int(out_width or pw)
+    k = ow / pw                                 # масштаб від координат обробки до результату
+    oh = int(round(H0 * ow / W0))
+    img = cv2.resize(frame, (ow, oh), interpolation=cv2.INTER_AREA)
     H, W = img.shape[:2]
-    if res.mask is not None:
-        green = np.zeros_like(img[res.horizon_y:])
-        green[res.mask > 0] = (0, 200, 0)
-        img[res.horizon_y:] = cv2.addWeighted(img[res.horizon_y:], 1.0, green, 0.4, 0)
-        cnts, _ = cv2.findContours(res.mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        cv2.drawContours(img, cnts, -1, (255, 160, 0), 1, offset=(0, res.horizon_y))
-    cv2.line(img, (0, res.horizon_y), (W, res.horizon_y), (255, 200, 0), 1)
-    if res.seed_rect:
-        x, y, w, h = res.seed_rect
-        cv2.rectangle(img, (x, y), (x + w, y + h), (255, 255, 0), 1)
-    for x, y in res.centers:
-        cv2.circle(img, (int(x), int(y)), 2, (0, 255, 255), -1)
-    if res.poly is not None:
-        ys = np.arange(res.centers[-1][1], H)
-        xs = np.polyval(res.poly, ys - res.horizon_y)
-        pts = np.stack([xs, ys], 1).astype(np.int32)
-        cv2.polylines(img, [pts], False, (0, 0, 255), 2)
-    if res.target:
-        cv2.circle(img, (int(res.target[0]), int(res.target[1])), 5, (0, 0, 255), 2)
-    cv2.line(img, (W // 2, H), (W // 2, H - 20), (255, 255, 255), 1)
-    if not text:
+    lw = max(1, int(round(k)))
+    if res is not None and road:
+        hy = int(round(res.horizon_y * k))
+        if res.mask is not None:
+            m = cv2.resize(res.mask, (W, H - hy), interpolation=cv2.INTER_NEAREST)
+            green = np.zeros_like(img[hy:])
+            green[m > 0] = (0, 200, 0)
+            img[hy:] = cv2.addWeighted(img[hy:], 1.0, green, 0.4, 0)
+            cnts, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(img, cnts, -1, (255, 160, 0), lw, offset=(0, hy))
+        cv2.line(img, (0, hy), (W, hy), (255, 200, 0), 1)
+        if res.seed_rect:
+            x, y, w, h = [int(round(v * k)) for v in res.seed_rect]
+            cv2.rectangle(img, (x, y), (x + w, y + h), (255, 255, 0), 1)
+        for x, y in res.centers:
+            cv2.circle(img, (int(x * k), int(y * k)), 2 * lw, (0, 255, 255), -1)
+        if res.poly is not None and res.centers:
+            ys = np.arange(res.centers[-1][1], H / k, 1.0 / k)
+            xs = np.polyval(res.poly, ys - res.horizon_y)
+            pts = (np.stack([xs, ys], 1) * k).astype(np.int32)
+            cv2.polylines(img, [pts], False, (0, 0, 255), 2 * lw, cv2.LINE_AA)
+        if res.target:
+            cv2.circle(img, (int(res.target[0] * k), int(res.target[1] * k)), 5 * lw, (0, 0, 255), 2)
+    cv2.line(img, (W // 2, H), (W // 2, H - 20 * lw), (255, 255, 255), 1)
+    if tracker is not None:
+        tracker.draw(img, W / max(1, tracker.W))
+    if not text or res is None:
         return img
     lines = [f"conf {res.confidence:.2f}  ang {math.degrees(res.angle_rad):+.1f}  off {res.offset:+.2f}",
              *status_lines]
